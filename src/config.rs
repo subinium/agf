@@ -1681,6 +1681,9 @@ mod tests {
     fn assert_compat_harness_roots(root: &std::path::Path) {
         let configured = std::env::var_os("COPILOT_HOME").is_some();
         let home = root.join("home");
+        // Windows resolves the profile folder without reading HOME or
+        // USERPROFILE, so point the resolver at the fixture home directly.
+        set_home_dir_for_test(home.clone()).unwrap();
         if configured {
             assert_eq!(goose_data_dir().unwrap(), root.join("goose root/data"));
             assert_eq!(
@@ -2464,26 +2467,37 @@ mod tests {
     #[test]
     fn goose_data_dir_honors_absolute_overrides_only() {
         use std::ffi::OsString;
-        let home = std::path::Path::new("/home/me");
-        let os = |text: &str| Some(OsString::from(text));
+        // Absolute on the host running the test: `/xdg` is not absolute on
+        // Windows, which has no drive letter in it.
+        let absolute = |name: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!("C:\\{name}"))
+            } else {
+                PathBuf::from(format!("/{name}"))
+            }
+        };
+        let home_dir = absolute("home").join("me");
+        let home = home_dir.as_path();
+        let os = |path: PathBuf| Some(OsString::from(path));
+        let text = |text: &str| Some(OsString::from(text));
         assert_eq!(
             goose_data_dir_from(None, None, None, home, false),
             home.join(".local/share/goose")
         );
         assert_eq!(
-            goose_data_dir_from(None, os("/xdg"), None, home, false),
-            PathBuf::from("/xdg/goose")
+            goose_data_dir_from(None, os(absolute("xdg")), None, home, false),
+            absolute("xdg").join("goose")
         );
         // Relative XDG / GOOSE_PATH_ROOT values are ignored by Goose itself.
         assert_eq!(
-            goose_data_dir_from(os("rel"), os("rel-xdg"), None, home, false),
+            goose_data_dir_from(text("rel"), text("rel-xdg"), None, home, false),
             home.join(".local/share/goose")
         );
         assert_eq!(
-            goose_data_dir_from(os("/root"), os("/xdg"), None, home, false),
-            PathBuf::from("/root/data")
+            goose_data_dir_from(os(absolute("root")), os(absolute("xdg")), None, home, false),
+            absolute("root").join("data")
         );
-        let windows = goose_data_dir_from(None, os("/xdg"), None, home, true);
+        let windows = goose_data_dir_from(None, os(absolute("xdg")), None, home, true);
         assert_eq!(
             windows,
             home.join("AppData")

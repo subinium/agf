@@ -52,8 +52,20 @@ impl Fixture {
             .env("OPENAI_API_KEY", "must-not-leak")
             .current_dir(&self.root);
         #[cfg(windows)]
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
+        {
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
+            // Windows resolves the profile folder without reading HOME or
+            // USERPROFILE, so name each store through its documented
+            // override, at the same paths the defaults use elsewhere. (Cline
+            // reads HOME itself; Goose's Windows store is under APPDATA.)
+            command
+                .env("COPILOT_HOME", self.home.join(".copilot"))
+                .env("AUGGIE_CODING_AGENT_DIR", self.home.join(".augment"))
+                .env("XDG_DATA_HOME", self.home.join(".local/share"))
+                .env("VIBE_HOME", self.home.join(".vibe"))
+                .env("FACTORY_HOME_OVERRIDE", &self.home);
         }
         command
     }
@@ -157,8 +169,17 @@ fn goose_sessions_are_listed_from_a_live_wal_database() {
     let fixture = Fixture::new("goose");
     let project = fixture.project("goose project");
     let data = fixture.root.join("xdg-data");
-    let db = data.join("goose/sessions/sessions.db");
-    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    // Goose keeps its data under %APPDATA%\Block\goose on Windows and
+    // ignores XDG_DATA_HOME there.
+    let db = if cfg!(windows) {
+        fixture
+            .root
+            .join("appdata/Block/goose/data/sessions/sessions.db")
+    } else {
+        data.join("goose/sessions/sessions.db")
+    };
+    let store = db.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&store).unwrap();
     // A legacy transcript Goose has already imported must not appear twice.
     fs::write(db.with_file_name("20240101_1.jsonl"), b"{}\n").unwrap();
     let writer = rusqlite::Connection::open(&db).unwrap();
@@ -190,7 +211,7 @@ fn goose_sessions_are_listed_from_a_live_wal_database() {
             [json!([{"type": "text", "text": "fix the flaky parser"}]).to_string()],
         )
         .unwrap();
-    let before = snapshot(&data);
+    let before = snapshot(&store);
     let env = [("XDG_DATA_HOME", data.to_str().unwrap())];
     let sessions = fixture.sessions(&env, "goose");
     assert_eq!(ids(&sessions), ["20261218_1", "20261218_2"]);
@@ -210,7 +231,7 @@ fn goose_sessions_are_listed_from_a_live_wal_database() {
         json!(["session", "--resume", "--session-id", "20261218_1"])
     );
     assert_eq!(plan["cwd"], json!(project));
-    assert_eq!(snapshot(&data), before);
+    assert_eq!(snapshot(&store), before);
     drop(writer);
 }
 
