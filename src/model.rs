@@ -31,6 +31,14 @@ pub enum Agent {
     PrimeAgent,
     Antigravity,
     Muse,
+    Goose,
+    Copilot,
+    Auggie,
+    Kilo,
+    Cline,
+    Crush,
+    Vibe,
+    Droid,
 }
 
 impl fmt::Display for Agent {
@@ -52,6 +60,14 @@ impl fmt::Display for Agent {
             Agent::PrimeAgent => write!(f, "Prime Agent"),
             Agent::Antigravity => write!(f, "Antigravity"),
             Agent::Muse => write!(f, "Muse Code"),
+            Agent::Goose => write!(f, "Goose"),
+            Agent::Copilot => write!(f, "Copilot CLI"),
+            Agent::Auggie => write!(f, "Auggie"),
+            Agent::Kilo => write!(f, "Kilo Code"),
+            Agent::Cline => write!(f, "Cline"),
+            Agent::Crush => write!(f, "Crush"),
+            Agent::Vibe => write!(f, "Mistral Vibe"),
+            Agent::Droid => write!(f, "Factory Droid"),
         }
     }
 }
@@ -75,6 +91,14 @@ impl Agent {
             Agent::PrimeAgent => (99, 102, 241), // #6366F1 indigo
             Agent::Antigravity => (142, 68, 173), // #8E44AD purple (Antigravity)
             Agent::Muse => (8, 102, 255),        // #0866FF Meta blue
+            Agent::Goose => (163, 230, 53),      // #A3E635 lime
+            Agent::Copilot => (194, 151, 255),   // #C297FF Copilot violet
+            Agent::Auggie => (6, 182, 212),      // #06B6D4 cyan
+            Agent::Kilo => (248, 246, 117),      // #F8F675 Kilo yellow
+            Agent::Cline => (244, 63, 94),       // #F43F5E rose
+            Agent::Crush => (107, 80, 255),      // #6B50FF Charm purple
+            Agent::Vibe => (250, 82, 15),        // #FA520F Mistral orange
+            Agent::Droid => (217, 70, 239),      // #D946EF fuchsia
         }
     }
 
@@ -96,6 +120,14 @@ impl Agent {
             Agent::PrimeAgent,
             Agent::Antigravity,
             Agent::Muse,
+            Agent::Goose,
+            Agent::Copilot,
+            Agent::Auggie,
+            Agent::Kilo,
+            Agent::Cline,
+            Agent::Crush,
+            Agent::Vibe,
+            Agent::Droid,
         ]
     }
 
@@ -118,6 +150,14 @@ impl Agent {
             Agent::PrimeAgent => "prime-agent",
             Agent::Antigravity => "agy",
             Agent::Muse => "muse",
+            Agent::Goose => "goose",
+            Agent::Copilot => "copilot",
+            Agent::Auggie => "auggie",
+            Agent::Kilo => "kilo",
+            Agent::Cline => "cline",
+            Agent::Crush => "crush",
+            Agent::Vibe => "vibe",
+            Agent::Droid => "droid",
         }
     }
 
@@ -140,22 +180,27 @@ impl Agent {
         let mut args = self.resume_args(session_id);
         // Only the selected ID is data; the preceding words are static flags.
         let id = args.pop().expect("resume arguments always include an ID");
-        format!(
-            "{} {} {}",
-            shell.program(program, self.cli_name()),
-            args.join(" "),
-            shell.quote(&id)
-        )
+        let mut words = vec![shell.program(program, self.cli_name())];
+        words.extend(args);
+        words.push(shell.quote(&id));
+        words.join(" ")
     }
 
     /// Exact argv shared by shell commands and structured resume plans.
     pub fn resume_args(&self, session_id: &str) -> Vec<String> {
+        // Copilot's `--resume` takes an optional value; the attached form
+        // can never be mistaken for a prompt. The whole word is quoted.
+        if *self == Agent::Copilot {
+            return vec![format!("--resume={session_id}")];
+        }
         let prefix: &[&str] = match self {
             Agent::Codex | Agent::Muse => &["resume"],
-            Agent::Kimi | Agent::Pi | Agent::Yolop => &["--session"],
-            Agent::OpenCode => &["-s"],
+            Agent::Kimi | Agent::Pi | Agent::Yolop | Agent::Auggie => &["--session"],
+            Agent::OpenCode | Agent::Kilo | Agent::Crush => &["-s"],
             Agent::Kiro => &["chat", "--resume-id"],
             Agent::Antigravity => &["--conversation"],
+            Agent::Goose => &["session", "--resume", "--session-id"],
+            Agent::Cline => &["--id"],
             _ => &["--resume"],
         };
         prefix
@@ -212,6 +257,34 @@ impl Agent {
                 ("plan (read-only)", " --plan"),
                 ("yolo (no approval)", " --yolo"),
             ],
+            Agent::Vibe => &[
+                ("default", ""),
+                ("accept-edits", " --approval-policy accept-edits"),
+                ("smart-approve", " --approval-policy smart-approve"),
+                ("auto-approve (yolo)", " --auto-approve"),
+            ],
+            Agent::Crush => &[
+                ("default", ""),
+                ("yolo (block dangerous)", " -y"),
+                ("sysadmin (allow all)", " --sysadmin"),
+            ],
+            Agent::Cline => &[
+                ("default", ""),
+                ("plan", " --plan"),
+                ("yolo (no approval)", " --yolo"),
+            ],
+            Agent::Kilo => &[
+                ("default", ""),
+                ("auto (approve non-denied)", " --auto"),
+                ("yolo (no approval)", " --yolo"),
+            ],
+            Agent::Copilot => &[
+                ("default", ""),
+                ("allow all tools", " --allow-all-tools"),
+                ("plan", " --mode plan"),
+                ("autopilot", " --mode autopilot"),
+                ("yolo (allow all)", " --allow-all"),
+            ],
             Agent::Antigravity => &[
                 ("default", ""),
                 ("accept-edits", " --mode accept-edits"),
@@ -225,10 +298,10 @@ impl Agent {
 
     /// Static command spelling, before executable resolution.
     pub fn new_session_cmd(&self) -> &'static str {
-        if *self == Agent::Kiro {
-            "kiro-cli chat"
-        } else {
-            self.cli_name()
+        match self {
+            Agent::Kiro => "kiro-cli chat",
+            Agent::Goose => "goose session",
+            _ => self.cli_name(),
         }
     }
 
@@ -261,6 +334,14 @@ impl Agent {
             Agent::PrimeAgent => "prime-agent",
             Agent::Antigravity => "antigravity",
             Agent::Muse => "muse",
+            Agent::Goose => "goose",
+            Agent::Copilot => "copilot",
+            Agent::Auggie => "auggie",
+            Agent::Kilo => "kilo",
+            Agent::Cline => "cline",
+            Agent::Crush => "crush",
+            Agent::Vibe => "vibe",
+            Agent::Droid => "droid",
         }
     }
 
@@ -283,6 +364,14 @@ impl Agent {
             "prime" | "prime-agent" | "prime-intellect" => Some(Agent::PrimeAgent),
             "antigravity" | "agy" => Some(Agent::Antigravity),
             "muse" | "muse-code" => Some(Agent::Muse),
+            "goose" | "goose-cli" | "block-goose" => Some(Agent::Goose),
+            "copilot" | "copilot-cli" | "github-copilot" | "gh-copilot" => Some(Agent::Copilot),
+            "auggie" | "augment" | "augment-code" => Some(Agent::Auggie),
+            "kilo" | "kilo-code" | "kilocode" | "kilo-cli" => Some(Agent::Kilo),
+            "cline" | "cline-cli" => Some(Agent::Cline),
+            "crush" | "charm-crush" => Some(Agent::Crush),
+            "vibe" | "mistral-vibe" | "mistral" => Some(Agent::Vibe),
+            "droid" | "factory" | "factory-droid" => Some(Agent::Droid),
             _ => None,
         }
     }
@@ -297,6 +386,14 @@ impl Agent {
                 | Agent::PrimeAgent
                 | Agent::Antigravity
                 | Agent::Muse
+                | Agent::Goose
+                | Agent::Copilot
+                | Agent::Auggie
+                | Agent::Kilo
+                | Agent::Cline
+                | Agent::Crush
+                | Agent::Vibe
+                | Agent::Droid
         )
     }
 }
@@ -348,7 +445,7 @@ impl Session {
         if self.timestamp < 946_684_800_000 {
             return "unknown".to_string();
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::time::now_ms();
         let diff_secs = (now - self.timestamp) / 1000;
         if diff_secs < -300 {
             return "future".to_string();
@@ -369,20 +466,11 @@ impl Session {
 
     /// Absolute date: `MM/DD` or `MM/DD/YY` if different year
     pub fn date_str(&self) -> String {
-        use chrono::{Local, TimeZone};
         if self.timestamp < 946_684_800_000 {
             return "—".to_string();
         }
-        let dt = match Local.timestamp_millis_opt(self.timestamp) {
-            chrono::LocalResult::Single(dt) => dt,
-            _ => return String::new(),
-        };
-        let now = Local::now();
-        if dt.format("%Y").to_string() == now.format("%Y").to_string() {
-            dt.format("%m/%d").to_string()
-        } else {
-            dt.format("%m/%d/%y").to_string()
-        }
+        let local = crate::time::local_tz();
+        crate::time::short_date(self.timestamp, crate::time::now_ms(), &local).unwrap_or_default()
     }
 
     /// Combined: `2h · 02/17`
@@ -408,21 +496,6 @@ impl Session {
             return crate::text::sanitize_terminal(&display);
         }
         crate::text::sanitize_terminal(&self.project_path)
-    }
-
-    pub fn search_text(&self, max_summaries: usize, include_summaries: bool) -> String {
-        let mut text = format!("{} {}", self.project_name, self.project_path);
-        if include_summaries {
-            for summary in self.summaries.iter().take(max_summaries) {
-                text.push(' ');
-                text.push_str(summary);
-            }
-        }
-        if let Some(ref branch) = self.git_branch {
-            text.push(' ');
-            text.push_str(branch);
-        }
-        text
     }
 
     pub fn identity(&self) -> SessionIdentity {
@@ -486,7 +559,7 @@ fn compare_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
 pub fn normalize_timestamp(candidate: i64, fallback: i64) -> i64 {
     const MIN_VALID_MS: i64 = 946_684_800_000; // 2000-01-01
     const FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::time::now_ms();
     let valid =
         |timestamp: i64| (MIN_VALID_MS..=now.saturating_add(FUTURE_SKEW_MS)).contains(&timestamp);
     if valid(candidate) {
@@ -697,6 +770,133 @@ mod tests {
     }
 
     #[test]
+    fn goose_resume_targets_the_session_id_and_starts_interactive_sessions() {
+        let shell = CommandShell::Posix;
+        assert_eq!(
+            Agent::Goose.resume_cmd_with_program("20261218_3'x", &shell, "goose"),
+            "goose session --resume --session-id '20261218_3'\\''x'"
+        );
+        assert_eq!(
+            Agent::Goose.resume_args("20261218_3"),
+            ["session", "--resume", "--session-id", "20261218_3"]
+        );
+        assert_eq!(Agent::Goose.new_session_cmd(), "goose session");
+        assert_eq!(Agent::parse("goose"), Some(Agent::Goose));
+        assert_eq!(Agent::Goose.slug(), "goose");
+        assert!(Agent::all().contains(&Agent::Goose));
+        assert!(!Agent::Goose.supports_delete());
+        assert_eq!(Agent::Goose.resume_mode_options(), [("default", "")]);
+    }
+
+    #[test]
+    fn copilot_resume_attaches_the_id_and_quotes_the_whole_word() {
+        assert_eq!(
+            Agent::Copilot.resume_cmd_with_program("abc'd", &CommandShell::Posix, "copilot"),
+            "copilot '--resume=abc'\\''d'"
+        );
+        assert_eq!(
+            Agent::Copilot.resume_cmd_with_program("abc", &CommandShell::PowerShell, "copilot"),
+            "copilot '--resume=abc'"
+        );
+        assert_eq!(Agent::Copilot.resume_args("abc"), ["--resume=abc"]);
+        assert_eq!(
+            Agent::Copilot.resume_mode_args(Some("plan")).unwrap(),
+            ["--mode", "plan"]
+        );
+        assert_eq!(Agent::parse("github-copilot"), Some(Agent::Copilot));
+        assert_eq!(Agent::Copilot.new_session_cmd(), "copilot");
+        assert!(!Agent::Copilot.supports_delete());
+    }
+
+    #[test]
+    fn auggie_resumes_by_session_flag_not_the_picker() {
+        assert_eq!(
+            Agent::Auggie.resume_cmd_with_program("id'1", &CommandShell::Posix, "auggie"),
+            "auggie --session 'id'\\''1'"
+        );
+        assert_eq!(Agent::parse("augment"), Some(Agent::Auggie));
+        assert_eq!(Agent::Auggie.new_session_cmd(), "auggie");
+        assert!(!Agent::Auggie.supports_delete());
+    }
+
+    #[test]
+    fn kilo_resumes_like_opencode_with_its_own_binary() {
+        assert_eq!(
+            Agent::Kilo.resume_cmd_with_program("ses_1'x", &CommandShell::Posix, "kilo"),
+            "kilo -s 'ses_1'\\''x'"
+        );
+        assert_eq!(
+            Agent::Kilo
+                .resume_mode_args(Some("yolo (no approval)"))
+                .unwrap(),
+            ["--yolo"]
+        );
+        assert_eq!(Agent::parse("Kilo Code"), Some(Agent::Kilo));
+        assert_eq!(Agent::Kilo.new_session_cmd(), "kilo");
+        assert!(!Agent::Kilo.supports_delete());
+        assert!(Agent::OpenCode.supports_delete());
+    }
+
+    #[test]
+    fn cline_resumes_by_id_flag() {
+        assert_eq!(
+            Agent::Cline.resume_cmd_with_program(
+                "1797585164000_ab'c",
+                &CommandShell::Posix,
+                "cline"
+            ),
+            "cline --id '1797585164000_ab'\\''c'"
+        );
+        assert_eq!(
+            Agent::Cline.resume_mode_args(Some("plan")).unwrap(),
+            ["--plan"]
+        );
+        assert_eq!(Agent::parse("cline"), Some(Agent::Cline));
+        assert!(!Agent::Cline.supports_delete());
+    }
+
+    #[test]
+    fn crush_resumes_with_session_flag() {
+        assert_eq!(
+            Agent::Crush.resume_cmd_with_program("a'b", &CommandShell::Posix, "crush"),
+            "crush -s 'a'\\''b'"
+        );
+        assert_eq!(
+            Agent::Crush
+                .resume_mode_args(Some("sysadmin (allow all)"))
+                .unwrap(),
+            ["--sysadmin"]
+        );
+        assert_eq!(Agent::parse("crush"), Some(Agent::Crush));
+        assert!(!Agent::Crush.supports_delete());
+    }
+
+    #[test]
+    fn vibe_resumes_with_resume_flag_and_approval_policies() {
+        assert_eq!(
+            Agent::Vibe.resume_cmd_with_program("3f2a'9c", &CommandShell::Posix, "vibe"),
+            "vibe --resume '3f2a'\\''9c'"
+        );
+        assert_eq!(
+            Agent::Vibe.resume_mode_args(Some("accept-edits")).unwrap(),
+            ["--approval-policy", "accept-edits"]
+        );
+        assert_eq!(Agent::parse("Mistral Vibe"), Some(Agent::Vibe));
+        assert!(!Agent::Vibe.supports_delete());
+    }
+
+    #[test]
+    fn droid_resumes_with_resume_flag() {
+        assert_eq!(
+            Agent::Droid.resume_cmd_with_program("0c9e'1", &CommandShell::Posix, "droid"),
+            "droid --resume '0c9e'\\''1'"
+        );
+        assert_eq!(Agent::parse("factory-droid"), Some(Agent::Droid));
+        assert_eq!(Agent::Droid.new_session_cmd(), "droid");
+        assert!(!Agent::Droid.supports_delete());
+    }
+
+    #[test]
     fn antigravity_resume_command_uses_conversation_flag() {
         assert_eq!(
             Agent::Antigravity.resume_cmd_with_program(
@@ -782,7 +982,7 @@ mod tests {
         };
         assert_eq!(make(0).relative_time_short(), "unknown");
         assert_eq!(
-            make(chrono::Utc::now().timestamp_millis() + 10 * 60_000).relative_time_short(),
+            make(crate::time::now_ms() + 10 * 60_000).relative_time_short(),
             "future"
         );
     }

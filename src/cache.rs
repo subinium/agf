@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
@@ -165,44 +165,84 @@ impl Drop for CacheWriteLock {
 }
 
 /// True when the `AGF_DEBUG` env var is set (any value), probed once per process.
-fn debug_enabled() -> bool {
+pub(crate) fn debug_enabled() -> bool {
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| std::env::var("AGF_DEBUG").is_ok())
 }
 
-fn to_cached(s: &Session) -> CachedSession {
-    CachedSession {
+/// Borrowed mirror of [`CachedSession`] used when writing, so persisting a
+/// large listing does not clone every string first. Field names and order
+/// must match `CachedSession`.
+#[derive(Serialize)]
+struct CachedSessionRef<'a> {
+    agent: Agent,
+    session_id: &'a str,
+    project_name: &'a str,
+    project_path: &'a str,
+    summaries: &'a [String],
+    timestamp: i64,
+    git_branch: Option<&'a str>,
+    worktree: Option<&'a str>,
+    recap: Option<&'a str>,
+    interactive: bool,
+}
+
+/// Summaries kept per cached session.
+const CACHED_SUMMARIES: usize = 10;
+
+fn to_cached(s: &Session) -> CachedSessionRef<'_> {
+    CachedSessionRef {
         agent: s.agent,
-        session_id: s.session_id.clone(),
-        project_name: s.project_name.clone(),
-        project_path: s.project_path.clone(),
-        summaries: s.summaries.iter().take(10).cloned().collect(),
+        session_id: &s.session_id,
+        project_name: &s.project_name,
+        project_path: &s.project_path,
+        summaries: &s.summaries[..s.summaries.len().min(CACHED_SUMMARIES)],
         timestamp: s.timestamp,
-        git_branch: s.git_branch.clone(),
-        worktree: s.worktree.clone(),
-        recap: s.recap.clone(),
+        git_branch: s.git_branch.as_deref(),
+        worktree: s.worktree.as_deref(),
+        recap: s.recap.as_deref(),
         interactive: s.interactive,
     }
 }
 
-fn from_cached(c: &CachedSession) -> Session {
+fn from_cached(c: CachedSession) -> Session {
     Session {
         agent: c.agent,
-        session_id: c.session_id.clone(),
-        project_name: c.project_name.clone(),
-        project_path: c.project_path.clone(),
-        summaries: c.summaries.clone(),
+        session_id: c.session_id,
+        project_name: c.project_name,
+        project_path: c.project_path,
+        summaries: c.summaries,
         timestamp: crate::model::normalize_timestamp(c.timestamp, 0),
-        git_branch: c.git_branch.clone(),
-        worktree: c.worktree.clone(),
-        recap: c.recap.clone(),
+        git_branch: c.git_branch,
+        worktree: c.worktree,
+        recap: c.recap,
         interactive: c.interactive,
     }
 }
 
+/// One agent's entry as written: either the prior entry carried over
+/// verbatim or a fresh scan borrowed from the live session list.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AgentCacheOut<'a> {
+    Prior(AgentCache),
+    Fresh {
+        fingerprint: &'a SourceFingerprint,
+        sessions: Vec<CachedSessionRef<'a>>,
+    },
+}
+
+/// Mirror of [`CacheFile`] for writing. A `BTreeMap` keeps the agent order,
+/// and so the file bytes, stable between writes.
+#[derive(Serialize)]
+struct CacheFileOut<'a> {
+    version: u32,
+    agf_version: &'a str,
+    agents: BTreeMap<Agent, AgentCacheOut<'a>>,
+}
+
 fn source_fingerprint(paths: &[PathBuf]) -> SourceFingerprint {
     use sha2::{Digest, Sha256};
-    use walkdir::WalkDir;
     let mut fingerprint = SourceFingerprint {
         sources: paths
             .iter()
@@ -212,75 +252,166 @@ fn source_fingerprint(paths: &[PathBuf]) -> SourceFingerprint {
         ..SourceFingerprint::default()
     };
     fingerprint.sources.sort();
-    let mut entry_fingerprints = Vec::new();
-    for p in paths {
-        match fs::symlink_metadata(p) {
-            Ok(_) => {}
+    // Walk roots and siblings in a fixed order and hash entries as they are
+    // visited. Collecting and sorting every path first held a `PathBuf` per
+    // entry (tens of MB on a large store) only to impose the same kind of
+    // deterministic order.
+    let mut roots: Vec<&PathBuf> = paths.iter().collect();
+    roots.sort();
+    roots.dedup();
+    let mut hasher = Sha256::new();
+    for root in roots {
+        let link = match fs::symlink_metadata(root) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 fingerprint.complete = false;
                 continue;
             }
+        };
+        // A root that is (or links to) a directory is walked; symlinks are
+        // followed only at the root, like the scanners that open it.
+        let is_dir = if link.file_type().is_symlink() {
+            fs::metadata(root).is_ok_and(|target| target.is_dir())
+        } else {
+            link.is_dir()
+        };
+        if is_dir {
+            record_dir(root, &mut fingerprint, &mut hasher);
+            walk_fingerprint_dir(root, 1, &mut fingerprint, &mut hasher);
+        } else {
+            record_file_or_link(root, &link, &mut fingerprint, &mut hasher);
         }
-        for entry in WalkDir::new(p).max_depth(8).follow_links(false).into_iter() {
-            let Ok(entry) = entry else {
-                fingerprint.complete = false;
-                continue;
-            };
-            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-                fingerprint.complete = false;
-                continue;
-            };
-            record_entry(
-                entry.path().to_path_buf(),
-                &metadata,
-                &mut fingerprint,
-                &mut entry_fingerprints,
-            );
-            if metadata.file_type().is_symlink() {
-                match fs::metadata(entry.path()) {
-                    Ok(target) if target.is_file() => {
-                        // Pi/Oh My Pi read file symlinks without walking linked
-                        // directories. Hash both the link and its actual target.
-                        match fs::canonicalize(entry.path()) {
-                            Ok(path) => record_entry(
-                                path,
-                                &target,
-                                &mut fingerprint,
-                                &mut entry_fingerprints,
-                            ),
-                            Err(_) => fingerprint.complete = false,
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => fingerprint.complete = false,
-                }
-            }
-        }
-    }
-    entry_fingerprints.sort_unstable();
-    let mut hasher = Sha256::new();
-    for (path, file_type, mtime_ns, size, device, inode) in entry_fingerprints {
-        let path = path.as_os_str().as_encoded_bytes();
-        hasher.update((path.len() as u64).to_le_bytes());
-        hasher.update(path);
-        hasher.update([file_type]);
-        hasher.update(mtime_ns.to_le_bytes());
-        hasher.update(size.to_le_bytes());
-        hasher.update(device.to_le_bytes());
-        hasher.update(inode.to_le_bytes());
     }
     fingerprint.digest = crate::text::hex_lower(&hasher.finalize());
     fingerprint
 }
 
-type EntryFingerprint = (PathBuf, u8, u64, u64, u64, u64);
+/// Deepest entry depth below a source root that is fingerprinted.
+const MAX_FINGERPRINT_DEPTH: usize = 8;
 
-fn record_entry(
-    path: PathBuf,
+/// Hash `dir`'s entries in file-name order, recursing into subdirectories
+/// without following symlinks.
+///
+/// `DirEntry::file_type` comes from the directory listing and
+/// `DirEntry::metadata` stats relative to the open directory, so each file
+/// costs one `statx` without re-resolving its full path, and a directory
+/// costs none: creating, removing or renaming a child already changes the
+/// child paths hashed here, so its own metadata adds nothing.
+fn walk_fingerprint_dir(
+    dir: &std::path::Path,
+    depth: usize,
+    fingerprint: &mut SourceFingerprint,
+    hasher: &mut sha2::Sha256,
+) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        fingerprint.complete = false;
+        return;
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(_) => fingerprint.complete = false,
+        }
+    }
+    entries.sort_by_cached_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            fingerprint.complete = false;
+            continue;
+        };
+        if file_type.is_dir() {
+            record_dir(&path, fingerprint, hasher);
+            if depth < MAX_FINGERPRINT_DEPTH {
+                walk_fingerprint_dir(&path, depth + 1, fingerprint, hasher);
+            }
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            fingerprint.complete = false;
+            continue;
+        };
+        record_file_or_link(&path, &metadata, fingerprint, hasher);
+    }
+}
+
+/// True for an empty SQLite write-ahead log. It holds no frames, so the
+/// database reads exactly as if it were absent; SQLite creates one on any
+/// open (agf's read-only opens leave one behind) and deletes it on a
+/// writer's clean close, so its presence alone must not read as a change.
+fn is_empty_wal(path: &std::path::Path, metadata: &fs::Metadata) -> bool {
+    metadata.is_file()
+        && metadata.len() == 0
+        && path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().ends_with(b"-wal"))
+}
+
+fn record_file_or_link(
+    path: &std::path::Path,
     metadata: &fs::Metadata,
     fingerprint: &mut SourceFingerprint,
-    entries: &mut Vec<EntryFingerprint>,
+    hasher: &mut sha2::Sha256,
+) {
+    if is_empty_wal(path, metadata) {
+        return;
+    }
+    record_entry(path, metadata, fingerprint, hasher);
+    if !metadata.file_type().is_symlink() {
+        return;
+    }
+    match fs::metadata(path) {
+        Ok(target) if target.is_file() => {
+            // Pi/Oh My Pi read file symlinks without walking linked
+            // directories. Hash both the link and its actual target.
+            match fs::canonicalize(path) {
+                Ok(target_path) => record_entry(&target_path, &target, fingerprint, hasher),
+                Err(_) => fingerprint.complete = false,
+            }
+        }
+        Ok(_) => {}
+        Err(_) => fingerprint.complete = false,
+    }
+}
+
+const ENTRY_DIR: u8 = 1;
+
+fn hash_entry(
+    hasher: &mut sha2::Sha256,
+    path: &std::path::Path,
+    file_type: u8,
+    mtime_ns: u64,
+    size: u64,
+    device: u64,
+    inode: u64,
+) {
+    use sha2::Digest;
+    let path = path.as_os_str().as_encoded_bytes();
+    hasher.update((path.len() as u64).to_le_bytes());
+    hasher.update(path);
+    hasher.update([file_type]);
+    hasher.update(mtime_ns.to_le_bytes());
+    hasher.update(size.to_le_bytes());
+    hasher.update(device.to_le_bytes());
+    hasher.update(inode.to_le_bytes());
+}
+
+fn record_dir(
+    path: &std::path::Path,
+    fingerprint: &mut SourceFingerprint,
+    hasher: &mut sha2::Sha256,
+) {
+    fingerprint.entries = fingerprint.entries.saturating_add(1);
+    hash_entry(hasher, path, ENTRY_DIR, 0, 0, 0, 0);
+}
+
+fn record_entry(
+    path: &std::path::Path,
+    metadata: &fs::Metadata,
+    fingerprint: &mut SourceFingerprint,
+    hasher: &mut sha2::Sha256,
 ) {
     let mtime_ns = match metadata.modified() {
         Ok(time) => time
@@ -296,7 +427,7 @@ fn record_entry(
     fingerprint.total_size = fingerprint.total_size.saturating_add(metadata.len());
     fingerprint.entries = fingerprint.entries.saturating_add(1);
     let file_type = if metadata.is_dir() {
-        1
+        ENTRY_DIR
     } else if metadata.is_file() {
         2
     } else if metadata.file_type().is_symlink() {
@@ -311,11 +442,38 @@ fn record_entry(
     };
     #[cfg(not(unix))]
     let (device, inode) = (0, 0);
-    entries.push((path, file_type, mtime_ns, metadata.len(), device, inode));
+    hash_entry(
+        hasher,
+        path,
+        file_type,
+        mtime_ns,
+        metadata.len(),
+        device,
+        inode,
+    );
 }
 
 pub(crate) fn agent_fingerprint(agent: Agent) -> SourceFingerprint {
     source_fingerprint(&config::data_sources(agent))
+}
+
+/// Fingerprint several agents at once. Each walk is dominated by `lstat`
+/// latency, so the agents' trees are walked on separate threads.
+fn agent_fingerprints(agents: &[Agent]) -> HashMap<Agent, SourceFingerprint> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = agents
+            .iter()
+            .map(|&agent| (agent, scope.spawn(move || agent_fingerprint(agent))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|(agent, handle)| {
+                // A panicking walk must read as "not observed", never as fresh.
+                let fingerprint = handle.join().unwrap_or_default();
+                (agent, fingerprint)
+            })
+            .collect()
+    })
 }
 
 /// Validate raw cache-file content. The cache is usable only when (a) it
@@ -348,48 +506,91 @@ fn parse_cache(content: &str, binary_version: &str) -> Result<CacheFile, String>
 /// Load cached sessions. Returns (sessions, stale_agents).
 /// stale_agents are agents whose data sources have changed since cache was written.
 pub fn load_cache() -> (Vec<Session>, Vec<Agent>) {
+    let loaded = load_cache_detailed();
+    (loaded.sessions, loaded.stale)
+}
+
+/// Result of [`load_cache_detailed`].
+pub struct LoadedCache {
+    pub sessions: Vec<Session>,
+    /// Agents whose sources changed since the cache was written.
+    pub stale: Vec<Agent>,
+    /// Fingerprints observed while loading, for the stale agents. Passing
+    /// them to the rescan as its `before` snapshot saves one full walk of
+    /// each stale agent's tree.
+    pub fingerprints: HashMap<Agent, SourceFingerprint>,
+}
+
+pub fn load_cache_detailed() -> LoadedCache {
     let path = cache_path();
+    let installed = config::installed_agents();
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
-        Err(_) => return (Vec::new(), config::installed_agents()),
+        Err(_) => {
+            return LoadedCache {
+                sessions: Vec::new(),
+                stale: installed,
+                fingerprints: HashMap::new(),
+            };
+        }
     };
 
-    let cache = match parse_cache(&content, AGF_VERSION) {
+    // Walk the agents' sources while the cache file is parsed.
+    let (parsed, mut current) = std::thread::scope(|scope| {
+        let walk = scope.spawn(|| agent_fingerprints(&installed));
+        let parsed = parse_cache(&content, AGF_VERSION);
+        (parsed, walk.join().unwrap_or_default())
+    });
+    drop(content);
+    let mut cache = match parsed {
         Ok(c) => c,
         Err(why) => {
             if debug_enabled() {
                 eprintln!("[agf] {why} → rescanning");
             }
-            return (Vec::new(), config::installed_agents());
+            return LoadedCache {
+                sessions: Vec::new(),
+                stale: installed,
+                fingerprints: current,
+            };
         }
     };
 
     let mut sessions = Vec::new();
     let mut stale = Vec::new();
+    let mut fingerprints = HashMap::new();
 
-    for agent in config::installed_agents() {
-        let current_fingerprint = source_fingerprint(&config::data_sources(agent));
+    for agent in installed {
+        let current_fingerprint = current.remove(&agent).unwrap_or_default();
 
-        match cache.agents.get(&agent) {
+        match cache.agents.remove(&agent) {
             Some(ac) => {
                 // Stale-while-revalidate: cached payload remains visible until
                 // a successful worker result replaces it.
+                if !current_fingerprint.is_complete() || ac.fingerprint != current_fingerprint {
+                    stale.push(agent);
+                    fingerprints.insert(agent, current_fingerprint);
+                }
                 sessions.extend(
                     ac.sessions
-                        .iter()
+                        .into_iter()
                         .filter(|cached| crate::model::valid_resume_id(&cached.session_id))
                         .map(from_cached),
                 );
-                if !current_fingerprint.is_complete() || ac.fingerprint != current_fingerprint {
-                    stale.push(agent);
-                }
             }
-            None => stale.push(agent),
+            None => {
+                stale.push(agent);
+                fingerprints.insert(agent, current_fingerprint);
+            }
         }
     }
 
     sessions.sort_by(|a, b| crate::model::compare_sessions(a, b, crate::model::SortMode::Time));
-    (sessions, stale)
+    LoadedCache {
+        sessions,
+        stale,
+        fingerprints,
+    }
 }
 
 /// Write all sessions to cache, grouped by agent.
@@ -405,6 +606,22 @@ pub fn write_cache(
     invalidate_agents: &std::collections::HashSet<Agent>,
     observed_fingerprints: &HashMap<Agent, SourceFingerprint>,
 ) {
+    let candidates: Vec<Agent> = config::installed_agents()
+        .into_iter()
+        .filter(|agent| !skip_agents.contains(agent) && !invalidate_agents.contains(agent))
+        .filter(|agent| {
+            observed_fingerprints
+                .get(agent)
+                .is_some_and(SourceFingerprint::is_complete)
+        })
+        .collect();
+    // Nothing was rescanned and nothing must be dropped: the file on disk is
+    // already current. The TUI calls this on every exit, so without this
+    // check each launch re-read, re-serialized and fsynced the whole cache.
+    if candidates.is_empty() && invalidate_agents.is_empty() {
+        return;
+    }
+
     let path = cache_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -419,8 +636,6 @@ pub fn write_cache(
         return;
     };
 
-    let mut agents: HashMap<Agent, AgentCache> = HashMap::new();
-
     // Start from prior entries. Agents not scanned by this process must remain
     // byte-for-byte associated with the fingerprint they were loaded under;
     // recomputing a newer fingerprint beside old payload would make stale data
@@ -428,57 +643,72 @@ pub fn write_cache(
     // gates this on schema AND binary version: entries written by another
     // binary are exactly the stale data issue #37 is about, so on upgrade we
     // drop them and let the next launch rescan those agents instead.
-    if let Ok(content) = fs::read_to_string(&path)
-        && let Ok(mut prior) = parse_cache(&content, AGF_VERSION)
-    {
-        agents.extend(prior.agents.drain());
-    }
+    let mut prior_agents = fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| parse_cache(&content, AGF_VERSION).ok())
+        .map(|prior| prior.agents)
+        .unwrap_or_default();
+    let mut changed = false;
     for agent in invalidate_agents {
-        agents.remove(agent);
+        changed |= prior_agents.remove(agent).is_some();
     }
 
-    for agent in config::installed_agents() {
-        if skip_agents.contains(&agent) || invalidate_agents.contains(&agent) {
-            continue;
-        }
-        let Some(observed) = observed_fingerprints.get(&agent) else {
-            continue;
-        };
-        // A source changed after the worker's final fingerprint and before
-        // cache persistence. Preserve the prior stale entry; the next launch
-        // will rescan instead of blessing pre-change payload as current.
-        if !observed.is_complete() || &agent_fingerprint(agent) != observed {
-            continue;
-        }
-        let agent_sessions: Vec<CachedSession> = sessions
+    // Each entry is stored under the fingerprint its scan observed, never a
+    // newer one. If a source changed after that scan, the next launch's
+    // fingerprint differs from the stored one and the agent is rescanned, so
+    // re-walking every scanned tree here to detect that change bought nothing
+    // but another full walk per agent.
+    let fresh: Vec<(Agent, &SourceFingerprint)> = candidates
+        .iter()
+        .filter_map(|agent| Some((*agent, observed_fingerprints.get(agent)?)))
+        .collect();
+    // An entry already stored under the same fingerprint describes the same
+    // source state; rewriting it would change nothing but the file's mtime.
+    changed |= fresh.iter().any(|(agent, observed)| {
+        prior_agents
+            .get(agent)
+            .is_none_or(|prior| &prior.fingerprint != *observed)
+    });
+    if !changed {
+        return;
+    }
+
+    let mut agents: BTreeMap<Agent, AgentCacheOut<'_>> = prior_agents
+        .into_iter()
+        .map(|(agent, entry)| (agent, AgentCacheOut::Prior(entry)))
+        .collect();
+    for (agent, observed) in fresh {
+        let agent_sessions = sessions
             .iter()
             .filter(|s| s.agent == agent)
             .map(to_cached)
             .collect();
         agents.insert(
             agent,
-            AgentCache {
-                fingerprint: observed.clone(),
+            AgentCacheOut::Fresh {
+                fingerprint: observed,
                 sessions: agent_sessions,
             },
         );
     }
 
-    let cache = CacheFile {
+    let cache = CacheFileOut {
         version: CACHE_VERSION,
-        agf_version: AGF_VERSION.to_string(),
+        agf_version: AGF_VERSION,
         agents,
     };
 
-    if let Ok(json) = serde_json::to_string(&cache) {
-        // Best-effort: a cache we failed to persist just costs the next launch
-        // a rescan, so there is nothing actionable to report here.
-        if crate::fsx::write_atomic(&path, json.as_bytes()).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
+    // Best-effort: a cache we failed to persist just costs the next launch
+    // a rescan, so there is nothing actionable to report here. Serialize
+    // straight into the temp file instead of building the JSON in memory.
+    let written = crate::fsx::write_atomic_with(&path, |out| {
+        serde_json::to_writer(out, &cache).map_err(std::io::Error::other)
+    });
+    if written.is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         }
     }
 }
@@ -495,7 +725,13 @@ pub struct ScanResult {
 ///
 /// The returned `JoinHandle` resolves once every worker has finished; the
 /// caller can use it to know when the channel will close.
-pub fn start_stale_scan(stale: &[Agent]) -> std::sync::mpsc::Receiver<ScanResult> {
+///
+/// `before` holds fingerprints from [`load_cache_detailed`], reused as each
+/// scan's `before` snapshot.
+pub fn start_stale_scan(
+    stale: &[Agent],
+    mut before: HashMap<Agent, SourceFingerprint>,
+) -> std::sync::mpsc::Receiver<ScanResult> {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
@@ -512,12 +748,14 @@ pub fn start_stale_scan(stale: &[Agent]) -> std::sync::mpsc::Receiver<ScanResult
     let (tx, rx) = mpsc::channel();
     for agent in stale {
         let tx = tx.clone();
+        let before = before.remove(&agent);
         thread::spawn(move || {
             let start = Instant::now();
-            let sessions =
-                std::panic::catch_unwind(|| crate::scanner::scan_agent_consistent(agent))
-                    .map_err(|_| "scanner panicked".to_string())
-                    .and_then(|result| result);
+            let sessions = std::panic::catch_unwind(move || {
+                crate::scanner::scan_agent_consistent_from(agent, before)
+            })
+            .map_err(|_| "scanner panicked".to_string())
+            .and_then(|result| result);
             if debug {
                 match &sessions {
                     Ok(scan) => eprintln!(
@@ -672,6 +910,92 @@ mod tests {
         assert_eq!(entry.sessions[0].git_branch.as_deref(), Some("main"));
     }
 
+    /// Runs in a child process with HOME/PATH/XDG_CACHE_HOME pointed at a
+    /// fixture, like the Yolop cache test, so the real cache is never touched.
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_cache_is_not_rewritten_and_round_trips_by_value() {
+        const CHILD_ENV: &str = "AGF_CACHE_UNCHANGED_FIXTURE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let home = temp_source("unchanged-home");
+            fs::create_dir_all(home.join("bin")).unwrap();
+            let executable = home.join("bin/claude");
+            fs::write(&executable, b"").unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cache::tests::unchanged_cache_is_not_rewritten_and_round_trips_by_value",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", home.join("bin"))
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env(CHILD_ENV, "1")
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            fs::remove_dir_all(home).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let claude = home.join(".claude");
+        let project = claude.join("projects/-tmp-p");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("sid-1.jsonl"), b"{\"cwd\":\"/tmp/p\"}\n").unwrap();
+        fs::write(
+            claude.join("history.jsonl"),
+            b"{\"display\":\"real prompt\",\"project\":\"/tmp/p\",\"sessionId\":\"sid-1\",\"timestamp\":1785542405000}\n",
+        )
+        .unwrap();
+        let path = cache_path();
+        assert!(path.starts_with(&home));
+
+        let scan = crate::scanner::scan_agent_consistent(Agent::ClaudeCode).unwrap();
+        let observed = HashMap::from([(Agent::ClaudeCode, scan.fingerprint.clone().unwrap())]);
+        let none = std::collections::HashSet::new();
+        write_cache(&scan.sessions, &none, &none, &observed);
+        let written = fs::read(&path).unwrap();
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        // TUI exit with nothing rescanned, and a rescan that observed the
+        // same source state: neither may rewrite the file.
+        write_cache(&scan.sessions, &none, &none, &HashMap::new());
+        write_cache(&scan.sessions, &none, &none, &observed);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old);
+        assert_eq!(fs::read(&path).unwrap(), written);
+
+        let (sessions, stale) = load_cache();
+        assert!(stale.is_empty(), "{stale:?}");
+        assert_eq!(sessions.len(), 1);
+        let (loaded, scanned) = (&sessions[0], &scan.sessions[0]);
+        assert_eq!(loaded.session_id, scanned.session_id);
+        assert_eq!(loaded.project_path, scanned.project_path);
+        assert_eq!(loaded.summaries, ["real prompt"]);
+        assert_eq!(loaded.timestamp, scanned.timestamp);
+
+        // An appended transcript makes the agent stale again.
+        fs::write(project.join("sid-1.jsonl"), b"{\"cwd\":\"/tmp/p\"}\n{}\n").unwrap();
+        assert_eq!(load_cache().1, [Agent::ClaudeCode]);
+    }
+
     #[test]
     fn fingerprint_distinguishes_changes_within_one_second() {
         let path = temp_source("nanoseconds");
@@ -708,6 +1032,51 @@ mod tests {
         assert_ne!(after.sources, other.sources);
         let _ = std::fs::remove_file(db);
         let _ = std::fs::remove_file(wal);
+    }
+
+    #[test]
+    fn fingerprint_treats_an_empty_wal_like_a_missing_one() {
+        let dir = temp_source("empty-wal");
+        fs::create_dir(&dir).unwrap();
+        let db = dir.join("store.db");
+        let wal = dir.join("store.db-wal");
+        let sources = [db.clone(), wal.clone()];
+        // A WAL database a writer closed cleanly: no `-wal` left.
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        drop(writer);
+        assert!(!wal.exists());
+        let closed = source_fingerprint(&sources);
+        // agf's own read-only open leaves an empty `-wal` behind.
+        let reader = crate::scanner::store_util::open_read_only(&db).unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        drop(reader);
+        assert!(fs::metadata(&wal).is_ok_and(|wal| wal.len() == 0) || !wal.exists());
+        assert_eq!(source_fingerprint(&sources), closed);
+        // An empty log a writer left, or one recreated with a new inode.
+        fs::write(&wal, b"").unwrap();
+        assert_eq!(source_fingerprint(&sources), closed);
+
+        // Frames in the log are data.
+        fs::write(&wal, b"frames").unwrap();
+        assert_ne!(source_fingerprint(&sources), closed);
+        // The same holds inside a walked directory.
+        let tree = dir.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("chat.db"), b"db").unwrap();
+        let walked = source_fingerprint(std::slice::from_ref(&tree));
+        fs::write(tree.join("chat.db-wal"), b"").unwrap();
+        assert_eq!(source_fingerprint(std::slice::from_ref(&tree)), walked);
+        // Only a WAL sidecar is exempt: other empty files still count.
+        let index = dir.join("projects.json");
+        let without = source_fingerprint(std::slice::from_ref(&index));
+        fs::write(&index, b"").unwrap();
+        assert_ne!(source_fingerprint(std::slice::from_ref(&index)), without);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

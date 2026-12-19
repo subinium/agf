@@ -4,12 +4,19 @@ use crate::error::AgfError;
 use crate::model::{Agent, Session, compare_sessions, normalize_timestamp};
 
 pub mod antigravity;
+pub mod auggie;
 pub mod claude;
+pub mod cline;
 pub mod codex;
+pub mod copilot;
+pub mod crush;
 pub mod cursor_agent;
+pub mod droid;
 pub mod gemini;
+pub mod goose;
 pub mod grok;
 pub mod hermes;
+pub mod kilo;
 pub mod kimi;
 pub mod kiro;
 pub mod muse;
@@ -17,7 +24,10 @@ pub mod oh_my_pi;
 pub mod opencode;
 pub mod pi;
 pub mod prime_agent;
+pub(crate) mod prompt;
 pub mod qwen;
+pub(crate) mod store_util;
+pub mod vibe;
 pub mod yolop;
 
 /// Truncate a string to `max` chars, appending "..." if truncated.
@@ -242,12 +252,16 @@ pub(crate) fn read_head_tail(
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
 
-    // Small file — read whole, no truncation needed.
+    // Small file — read whole, no truncation needed. Decode lossily like the
+    // windowed branch: a torn multibyte char at the end of a file that is
+    // being appended to must not turn a readable log into a read error.
     if len <= head_bytes + tail_bytes {
-        let mut buf = String::with_capacity(len as usize);
-        file.read_to_string(&mut buf).ok()?;
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf).ok()?;
+        let head = String::from_utf8(buf)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         return Some(HeadTail {
-            head: buf,
+            head,
             tail: String::new(),
             truncated: false,
         });
@@ -301,8 +315,38 @@ fn trim_partial_first_line(bytes: &[u8]) -> String {
     }
 }
 
-pub fn scan_agent(agent: Agent) -> Result<Vec<Session>, AgfError> {
-    match agent {
+/// What one scanner read.
+pub struct ScanOutcome {
+    pub sessions: Vec<Session>,
+    /// False when the scanner skipped a store it could not read (one bad
+    /// project database, an unreadable optional index) and returned the
+    /// rest. Such a result is shown, but never cached as the agent's
+    /// authoritative state: the skipped store can become readable without
+    /// any change the source fingerprint would notice.
+    pub complete: bool,
+}
+
+impl ScanOutcome {
+    pub(crate) fn complete(sessions: Vec<Session>) -> Self {
+        Self {
+            sessions,
+            complete: true,
+        }
+    }
+}
+
+/// `AGF_DEBUG` diagnostics for a store a scanner skipped, matching the
+/// `[agf] ...` lines the scan workers print.
+pub(crate) fn debug_skipped(agent: Agent, store: &std::path::Path, error: &dyn std::fmt::Display) {
+    if crate::cache::debug_enabled() {
+        eprintln!("[agf] {agent} skipped {}: {error}", store.display());
+    }
+}
+
+pub fn scan_agent(agent: Agent) -> Result<ScanOutcome, AgfError> {
+    let sessions = match agent {
+        Agent::Copilot => return copilot::scan(),
+        Agent::Crush => return crush::scan(),
         Agent::ClaudeCode => claude::scan(),
         Agent::Codex => codex::scan(),
         Agent::Grok => grok::scan(),
@@ -319,23 +363,49 @@ pub fn scan_agent(agent: Agent) -> Result<Vec<Session>, AgfError> {
         Agent::PrimeAgent => prime_agent::scan(),
         Agent::Antigravity => antigravity::scan(),
         Agent::Muse => muse::scan(),
-    }
+        Agent::Goose => goose::scan(),
+        Agent::Auggie => auggie::scan(),
+        Agent::Kilo => kilo::scan(),
+        Agent::Cline => cline::scan(),
+        Agent::Vibe => vibe::scan(),
+        Agent::Droid => droid::scan(),
+    }?;
+    Ok(ScanOutcome::complete(sessions))
 }
 
 pub struct CompletedScan {
     pub sessions: Vec<Session>,
-    /// Present only when sources were unchanged for the whole scan. The
-    /// sessions remain useful when an active agent appended concurrently, but
-    /// that snapshot must not be persisted as fresh cache state.
+    /// Present only when sources were unchanged for the whole scan and the
+    /// scanner read every store ([`ScanOutcome::complete`]). The sessions
+    /// remain useful when an active agent appended concurrently or one store
+    /// was skipped, but that snapshot must not be persisted as fresh cache
+    /// state.
     pub fingerprint: Option<crate::cache::SourceFingerprint>,
 }
 
+#[cfg(test)]
 pub fn scan_agent_consistent(agent: Agent) -> Result<CompletedScan, String> {
-    let before = crate::cache::agent_fingerprint(agent);
-    let mut sessions = scan_agent(agent).map_err(|error| error.to_string())?;
+    scan_agent_consistent_from(agent, None)
+}
+
+/// Scan one agent and report its source fingerprint only when the sources
+/// did not change during the scan. `before` may be a fingerprint taken
+/// earlier, e.g. by `cache::load_cache_detailed` moments ago. An older
+/// snapshot only widens the window in which a concurrent change makes the
+/// result uncacheable (sources never return to an earlier fingerprint), so it
+/// safely replaces one full walk of the agent's tree per scan.
+pub fn scan_agent_consistent_from(
+    agent: Agent,
+    before: Option<crate::cache::SourceFingerprint>,
+) -> Result<CompletedScan, String> {
+    let before = before.unwrap_or_else(|| crate::cache::agent_fingerprint(agent));
+    let ScanOutcome {
+        mut sessions,
+        complete,
+    } = scan_agent(agent).map_err(|error| error.to_string())?;
     sessions.retain(|session| crate::model::valid_resume_id(&session.session_id));
     let after = crate::cache::agent_fingerprint(agent);
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::time::now_ms();
     let mut future_clamped = false;
     for session in &mut sessions {
         let raw_timestamp = session.timestamp;
@@ -349,15 +419,30 @@ pub fn scan_agent_consistent(agent: Agent) -> Result<CompletedScan, String> {
     sessions.sort_by(|a, b| compare_sessions(a, b, crate::model::SortMode::Time));
     Ok(CompletedScan {
         sessions,
-        fingerprint: (before == after && !future_clamped).then_some(after),
+        fingerprint: (complete && before == after && !future_clamped).then_some(after),
     })
 }
 
 pub fn scan_agents_detailed(agents: &[Agent]) -> Vec<(Agent, Result<CompletedScan, String>)> {
+    scan_agents_detailed_from(agents, std::collections::HashMap::new())
+}
+
+/// [`scan_agents_detailed`] reusing `before` fingerprints already observed
+/// for some agents (see [`scan_agent_consistent_from`]).
+pub fn scan_agents_detailed_from(
+    agents: &[Agent],
+    mut before: std::collections::HashMap<Agent, crate::cache::SourceFingerprint>,
+) -> Vec<(Agent, Result<CompletedScan, String>)> {
     let handles: Vec<_> = agents
         .iter()
         .copied()
-        .map(|agent| (agent, thread::spawn(move || scan_agent_consistent(agent))))
+        .map(|agent| {
+            let before = before.remove(&agent);
+            (
+                agent,
+                thread::spawn(move || scan_agent_consistent_from(agent, before)),
+            )
+        })
         .collect();
     handles
         .into_iter()
@@ -468,6 +553,18 @@ mod tests {
         assert!(ht.head.contains("\"a\":1"));
         assert!(ht.head.contains("\"c\":3"));
         assert!(ht.tail.is_empty());
+    }
+
+    #[test]
+    fn read_head_tail_small_file_decodes_invalid_utf8_lossily() {
+        // A record followed by a torn 3-byte char, as seen mid-append.
+        let mut content = b"{\"a\":\"\xed\x95\x9c\"}\n".to_vec();
+        content.extend_from_slice(b"{\"b\":\"\xed\x95");
+        let path = write_tmp("agf-test-small-torn.jsonl", &content);
+        let ht = read_head_tail(&path, 1024, 1024).expect("small torn file is readable");
+        assert!(!ht.truncated);
+        assert_eq!(ht.head.lines().next(), Some("{\"a\":\"\u{d55c}\"}"));
+        assert!(ht.head.ends_with('\u{fffd}'), "head was: {:?}", ht.head);
     }
 
     #[test]

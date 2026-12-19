@@ -20,7 +20,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "agf-omp-scan-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let session_dir = root.join("-tmp-project");
         fs::create_dir_all(&session_dir).unwrap();

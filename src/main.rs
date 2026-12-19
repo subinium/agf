@@ -15,6 +15,7 @@ mod settings;
 mod shell;
 mod stats;
 mod text;
+mod time;
 mod tui;
 mod watch;
 
@@ -377,7 +378,11 @@ fn run_with_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::
         // Load whatever the cache has — even if stale, we open the TUI on it
         // immediately so cold starts feel instant. Stale agents refresh in
         // the background and stream their results into the running TUI.
-        let (sessions, stale_agents) = cache::load_cache();
+        let cache::LoadedCache {
+            sessions,
+            stale: stale_agents,
+            fingerprints,
+        } = cache::load_cache_detailed();
 
         // Cold cache + no installed agents: nothing we can ever scan.
         if sessions.is_empty() && stale_agents.is_empty() {
@@ -388,7 +393,7 @@ fn run_with_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::
         let scan_rx = if stale_agents.is_empty() {
             None
         } else {
-            Some(cache::start_stale_scan(&stale_agents))
+            Some(cache::start_stale_scan(&stale_agents, fingerprints))
         };
         let scanning_agents: std::collections::HashSet<model::Agent> =
             stale_agents.iter().copied().collect();
@@ -478,7 +483,11 @@ fn scan_for_cli(
             model::Agent::parse(name).ok_or_else(|| anyhow::anyhow!("unknown agent {name:?}"))
         })
         .transpose()?;
-    let (mut sessions, stale) = cache::load_cache();
+    let cache::LoadedCache {
+        mut sessions,
+        stale,
+        fingerprints,
+    } = cache::load_cache_detailed();
     let agents_to_scan = match requested {
         Some(agent) if stale.contains(&agent) || !config::is_agent_installed(agent) => vec![agent],
         Some(_) => Vec::new(),
@@ -488,7 +497,7 @@ fn scan_for_cli(
         let mut succeeded = std::collections::HashSet::new();
         let mut observed_fingerprints = std::collections::HashMap::new();
         let mut failures = Vec::new();
-        for (agent, result) in scanner::scan_agents_detailed(&agents_to_scan) {
+        for (agent, result) in scanner::scan_agents_detailed_from(&agents_to_scan, fingerprints) {
             match result {
                 Ok(scan) => {
                     sessions.retain(|session| session.agent != agent);

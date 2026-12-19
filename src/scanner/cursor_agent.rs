@@ -7,6 +7,7 @@ use walkdir::WalkDir;
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
 
+use super::prompt::{self, Prompt};
 use super::{for_each_bounded_line, project_name_from_path, truncate};
 
 /// Max chars stored per session summary.
@@ -43,6 +44,10 @@ fn scan_from(cursor_dir: &Path) -> Result<Vec<Session>, AgfError> {
     // with many Cursor workspaces.
     let store_dbs = index_store_dbs(&chats_dir)?;
     let mut sessions: HashMap<String, (bool, Session)> = HashMap::new();
+    // Every transcript of a project shares one dash-encoded directory, and
+    // decoding it probes the filesystem (up to 512 `stat`s of backtracking).
+    // Decode each project once, not once per session.
+    let mut decoded_projects: HashMap<String, Option<PathBuf>> = HashMap::new();
 
     // Single walk covers both storage formats:
     //
@@ -113,7 +118,15 @@ fn scan_from(cursor_dir: &Path) -> Result<Vec<Session>, AgfError> {
             continue;
         }
 
-        let Some(project_path) = decode_dash_path(encoded_dir) else {
+        let project_path = match decoded_projects.get(encoded_dir) {
+            Some(decoded) => decoded.clone(),
+            None => {
+                let decoded = decode_dash_path(encoded_dir);
+                decoded_projects.insert(encoded_dir.to_string(), decoded.clone());
+                decoded
+            }
+        };
+        let Some(project_path) = project_path else {
             continue;
         };
 
@@ -297,20 +310,37 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 /// the actual `<user_query>` prompt. We skip info blocks and strip the query tags.
 fn extract_first_prompt(jsonl_path: &Path) -> Option<String> {
     let mut found = None;
+    let mut command = None;
     let mut lines_seen = 0usize;
     for_each_bounded_line(jsonl_path, MAX_PARSE_BYTES, MAX_LINE_BYTES, |line| {
         if found.is_some() || lines_seen >= MAX_PARSE_LINES {
             return;
         }
         lines_seen += 1;
+        // Only user rows can hold the prompt; skip parsing assistant/tool rows.
+        if !contains_bytes(line, br#""user""#) {
+            return;
+        }
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
-            found = prompt_from_cursor_value(&value);
+            match prompt_from_cursor_value(&value) {
+                Some(Prompt::Real(text)) => found = Some(text),
+                Some(Prompt::Command(text)) => {
+                    command.get_or_insert(text);
+                }
+                None => {}
+            }
         }
     });
-    found
+    found.or(command)
 }
 
-fn prompt_from_cursor_value(value: &serde_json::Value) -> Option<String> {
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn prompt_from_cursor_value(value: &serde_json::Value) -> Option<Prompt> {
     if value.get("role").and_then(|v| v.as_str()) != Some("user") {
         return None;
     }
@@ -319,6 +349,7 @@ fn prompt_from_cursor_value(value: &serde_json::Value) -> Option<String> {
         .and_then(|m| m.get("content"))
         .and_then(|c| c.as_array())?;
 
+    let mut command = None;
     for part in parts {
         if part.get("type").and_then(|t| t.as_str()) != Some("text") {
             continue;
@@ -346,11 +377,19 @@ fn prompt_from_cursor_value(value: &serde_json::Value) -> Option<String> {
             }
             None => text.trim(),
         };
-        if !prompt.is_empty() {
-            return Some(truncate(prompt, SUMMARY_MAX_CHARS));
+        // Shared cleanup drops other injected blocks and demotes slash
+        // commands so a later real prompt can win.
+        match prompt::classify(prompt) {
+            Some(Prompt::Real(text)) => {
+                return Some(Prompt::Real(truncate(&text, SUMMARY_MAX_CHARS)));
+            }
+            Some(Prompt::Command(text)) => {
+                command.get_or_insert_with(|| Prompt::Command(truncate(&text, SUMMARY_MAX_CHARS)));
+            }
+            None => {}
         }
     }
-    None
+    command
 }
 
 /// Backtracking path decoder: dash-encoded path -> filesystem path.
@@ -856,6 +895,27 @@ mod tests {
         let _ = fs::remove_file(&path);
         fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn extract_first_prompt_prefers_a_real_prompt_over_commands_and_context() {
+        let path = temp_jsonl(
+            "noise-first",
+            br#"{"role":"user","message":{"content":[{"type":"text","text":"<user_info>OS: linux</user_info>"},{"type":"text","text":"<user_query>/model</user_query>"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}
+{"role":"user","message":{"content":[{"type":"text","text":"<git_status>clean</git_status>"},{"type":"text","text":"<user_query>\nFix the flaky test\n</user_query>"}]}}"#,
+        );
+        let result = extract_first_prompt(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(result.as_deref(), Some("Fix the flaky test"));
+
+        let path = temp_jsonl(
+            "only-command",
+            br#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>/clear</user_query>"}]}}"#,
+        );
+        let result = extract_first_prompt(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(result.as_deref(), Some("/clear"));
     }
 
     /// Regression: a text part containing `</user_query>` BEFORE `<user_query>`

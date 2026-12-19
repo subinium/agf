@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::time::parse_rfc3339_ms;
 
+use super::prompt::{self, Prompt};
 use super::{collapse_whitespace, truncate};
 
 /// Maximum bytes to read from a legacy JSON session file.
@@ -162,7 +164,7 @@ fn parse_session(
         return Ok(None);
     };
     let mut summaries: Vec<String> = fields.summary.into_iter().collect();
-    if let Some(prompt) = fields.prompt
+    if let Some(prompt) = fields.prompt.or(fields.command)
         && !summaries.contains(&prompt)
     {
         summaries.push(prompt);
@@ -189,12 +191,13 @@ struct SessionFields {
     activity: Option<i64>,
     summary: Option<String>,
     prompt: Option<String>,
+    command: Option<String>,
     subagent: bool,
 }
 
 impl SessionFields {
     fn update_time(&mut self, value: &Value) {
-        if let Some(time) = value.as_str().and_then(parse_iso8601_ms) {
+        if let Some(time) = value.as_str().and_then(parse_rfc3339_ms) {
             self.activity = Some(self.activity.map_or(time, |previous| previous.max(time)));
         }
     }
@@ -237,18 +240,28 @@ impl SessionFields {
             self.update_time(timestamp);
         }
         if self.prompt.is_none() && kind == Some("user") {
-            self.prompt = value.get("content").and_then(|content| {
+            let text = value.get("content").and_then(|content| {
                 if let Some(text) = content.as_str() {
-                    summary_text(text)
+                    Some(text.to_string())
                 } else {
-                    let text: String = content
-                        .as_array()?
-                        .iter()
-                        .filter_map(|part| part.get("text").and_then(Value::as_str))
-                        .collect();
-                    summary_text(&text)
+                    Some(
+                        content
+                            .as_array()?
+                            .iter()
+                            .filter_map(|part| part.get("text").and_then(Value::as_str))
+                            .collect::<String>(),
+                    )
                 }
             });
+            // A slash command or `!` shell escape is kept only as a fallback
+            // for a session without any real prompt.
+            match text.as_deref().and_then(prompt::classify) {
+                Some(Prompt::Real(text)) => self.prompt = summary_text(&text),
+                Some(Prompt::Command(text)) if self.command.is_none() => {
+                    self.command = summary_text(&text);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -403,13 +416,6 @@ impl<'de> Visitor<'de> for LegacyMessages<'_> {
     }
 }
 
-/// Parse an ISO 8601 / RFC 3339 string to Unix milliseconds.
-fn parse_iso8601_ms(s: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.timestamp_millis())
-}
-
 /// SHA256 hex digest.
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -467,7 +473,7 @@ mod tests {
         assert_eq!(session.session_id, "12345678-full-session-id");
         assert_eq!(
             session.timestamp,
-            parse_iso8601_ms("2026-08-03T00:00:00Z").unwrap()
+            parse_rfc3339_ms("2026-08-03T00:00:00Z").unwrap()
         );
         assert!(session.summaries.contains(&"Updated title".to_string()));
         assert!(session.summaries.contains(&"Find the bug".to_string()));
@@ -509,7 +515,7 @@ mod tests {
         assert_eq!(session.session_id, "full-legacy-id");
         assert_eq!(
             session.timestamp,
-            parse_iso8601_ms("2026-08-02T00:00:00Z").unwrap()
+            parse_rfc3339_ms("2026-08-02T00:00:00Z").unwrap()
         );
         assert_eq!(session.summaries, ["한글 \"quoted\" prompt"]);
         for cut in 1..=2 {
@@ -540,7 +546,7 @@ mod tests {
         assert_eq!(session.summaries, ["한글 \"quoted\""]);
         assert_eq!(
             session.timestamp,
-            parse_iso8601_ms("2026-08-03T00:00:00Z").unwrap()
+            parse_rfc3339_ms("2026-08-03T00:00:00Z").unwrap()
         );
     }
 
@@ -560,7 +566,7 @@ mod tests {
         assert_eq!(session.session_id, "full-jsonl-id");
         assert_eq!(
             session.timestamp,
-            parse_iso8601_ms("2026-08-05T00:00:00Z").unwrap()
+            parse_rfc3339_ms("2026-08-05T00:00:00Z").unwrap()
         );
         assert_eq!(session.summaries, ["latest title", "first prompt"]);
     }
@@ -628,8 +634,34 @@ mod tests {
         assert_eq!(session.summaries, [format!("{}...", "한".repeat(100))]);
         assert_eq!(
             session.timestamp,
-            parse_iso8601_ms("2026-08-04T00:00:00Z").unwrap()
+            parse_rfc3339_ms("2026-08-04T00:00:00Z").unwrap()
         );
+    }
+
+    #[test]
+    fn first_real_prompt_wins_over_commands_and_referenced_file_dumps() {
+        let rows = [
+            serde_json::json!({"id": "u1", "type": "user", "content": [{"text": "/stats"}],
+                "timestamp": "2026-08-04T00:00:00Z"}),
+            serde_json::json!({"id": "u2", "type": "user",
+                "content": [{"text": "@a.rs explain\n--- Content from referenced files ---\nfn main() {}"}],
+                "timestamp": "2026-08-04T00:00:01Z"}),
+        ];
+        let body = format!("{}{}\n{}\n", jsonl_header(), rows[0], rows[1]);
+        let path = fixture_file("noise", "jsonl", body.as_bytes());
+        let session = parse_session(&path, "/project", "project")
+            .unwrap()
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(session.summaries, ["@a.rs explain"]);
+
+        let body = format!("{}{}\n", jsonl_header(), rows[0]);
+        let path = fixture_file("command-only", "jsonl", body.as_bytes());
+        let session = parse_session(&path, "/project", "project")
+            .unwrap()
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(session.summaries, ["/stats"]);
     }
 
     #[test]
@@ -660,7 +692,7 @@ mod tests {
         assert_eq!(session.summaries, ["checkpoint prompt"]);
         assert_eq!(
             session.timestamp,
-            parse_iso8601_ms("2026-08-03T00:00:00Z").unwrap()
+            parse_rfc3339_ms("2026-08-03T00:00:00Z").unwrap()
         );
     }
 
@@ -701,7 +733,7 @@ mod tests {
         assert_eq!(sessions[0].project_path, project);
         assert_eq!(
             sessions[0].timestamp,
-            parse_iso8601_ms("2026-08-06T00:00:00Z").unwrap()
+            parse_rfc3339_ms("2026-08-06T00:00:00Z").unwrap()
         );
         assert_eq!(sessions[0].summaries, ["migrated"]);
         fs::write(old_chats.join("session-old.json"), r#"{"sessionId":"full-jsonl-id","lastUpdated":"2026-08-06T00:00:00Z","summary":"legacy tie","messages":[]}"#).unwrap();

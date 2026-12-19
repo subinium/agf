@@ -21,6 +21,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `rename(2)` is atomic within a filesystem, so a concurrent reader sees
 /// either the old file or the complete new one, never a torn prefix.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_with(path, |out| out.write_all(contents))
+}
+
+/// [`write_atomic`] for content produced incrementally: `write` streams into
+/// a buffered writer on the temp file, so a large serialized value never has
+/// to exist in memory as one byte string.
+pub fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
     let destination = resolve_symlink_target(path)?;
     let permissions = match fs::metadata(&destination) {
         Ok(metadata) => Some(metadata.permissions()),
@@ -29,7 +39,10 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     };
     let (tmp, mut file) = create_unique_temp(&destination)?;
     let write_result = (|| {
-        file.write_all(contents)?;
+        let mut buffered = io::BufWriter::with_capacity(64 * 1024, &mut file);
+        write(&mut buffered)?;
+        buffered.flush()?;
+        drop(buffered);
         // Preserve restrictive permissions before syncing the replacement.
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
@@ -164,6 +177,34 @@ mod tests {
         write_atomic(&path, b"new\n").unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_atomic_with_streams_and_failed_writes_keep_the_original() {
+        let dir = temp_dir("stream");
+        let path = dir.join("sessions.json");
+        write_atomic_with(&path, |out| {
+            for chunk in ["{", "\"a\":1", "}"] {
+                out.write_all(chunk.as_bytes())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+
+        let failed = write_atomic_with(&path, |out| {
+            out.write_all(b"partial")?;
+            Err(io::Error::other("serializer failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".agf-tmp-"))
+            .count();
+        assert_eq!(leftovers, 0);
         let _ = fs::remove_dir_all(dir);
     }
 

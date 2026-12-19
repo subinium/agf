@@ -178,7 +178,9 @@ not expose a receive-length setting, so a streaming byte guard limits input
 before SDK parsing. Oversized lines close the connection, even without a final
 newline; they produce a nonzero process exit and a bounded stderr diagnostic,
 not an AGF tool envelope. The limit resets after each LF. Empty stdin/EOF is a
-clean shutdown. An invalid first handshake request fails initialization.
+clean shutdown. A request sent before `initialize` without the `2026-07-28`
+request metadata gets a JSON-RPC `-32602` error and runs nothing; the connection
+stays open for a handshake.
 
 ## Errors And Trust
 

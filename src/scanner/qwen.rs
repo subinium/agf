@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::time::parse_rfc3339_ms;
 
+use super::prompt::{self, Prompt};
 use super::{collapse_whitespace, project_name_from_path, read_head_tail, truncate};
 
 const MAX_HEAD_BYTES: u64 = 2 * 1024 * 1024;
@@ -87,7 +89,7 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
         .unwrap_or(0);
     let title = latest_title(path)?;
     let mut summaries = Vec::new();
-    for text in [title, head.prompt] {
+    for text in [title, head.prompt.or(head.command)] {
         let Some(text) = text
             .map(|text| collapse_whitespace(&text))
             .filter(|text| !text.is_empty())
@@ -102,7 +104,7 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
     let timestamp = if file_time != 0 {
         file_time
     } else {
-        parse_iso(&head.start_time).unwrap_or(0)
+        parse_rfc3339_ms(&head.start_time).unwrap_or(0)
     };
     let interactive = !matches!(
         head.source_type.as_deref(),
@@ -130,6 +132,8 @@ struct HeadInfo {
     start_time: String,
     git_branch: Option<String>,
     prompt: Option<String>,
+    /// First slash command, used when the session has no real prompt.
+    command: Option<String>,
     source_type: Option<String>,
 }
 
@@ -194,7 +198,7 @@ fn read_head(path: &Path) -> Result<Option<HeadInfo>, AgfError> {
             && record.get("type").and_then(Value::as_str) == Some("user")
             && record.get("subtype").is_none()
         {
-            info.prompt = string_at(record, "/systemPayload/displayText").or_else(|| {
+            let text = string_at(record, "/systemPayload/displayText").or_else(|| {
                 record
                     .pointer("/message/parts")
                     .and_then(Value::as_array)
@@ -204,6 +208,15 @@ fn read_head(path: &Path) -> Result<Option<HeadInfo>, AgfError> {
                         })
                     })
             });
+            // Keep reading past slash commands and injected context; a
+            // command is only the fallback for a session with no prompt.
+            match text.as_deref().and_then(prompt::classify) {
+                Some(Prompt::Real(text)) => info.prompt = Some(text),
+                Some(Prompt::Command(text)) => {
+                    info.command.get_or_insert(text);
+                }
+                None => {}
+            }
         }
         if record.get("type").and_then(Value::as_str) == Some("system")
             && record.get("subtype").and_then(Value::as_str) == Some("session_source")
@@ -247,12 +260,6 @@ fn string_at(value: &Value, pointer: &str) -> Option<String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_string)
-}
-
-fn parse_iso(timestamp: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .ok()
-        .map(|timestamp| timestamp.timestamp_millis())
 }
 
 fn is_session_id(id: &str) -> bool {
@@ -326,6 +333,51 @@ mod tests {
         assert_eq!(session.summaries[1], "Implement the session picker");
         assert_eq!(session.git_branch.as_deref(), Some("feat/qwen"));
         assert_eq!(session.timestamp, 1_786_000_123_000);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn first_prompt_skips_commands_and_injected_context() {
+        let root = std::env::temp_dir().join(format!("agf-qwen-scan-noise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chats = root.join("projects/project-id/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let user = |id: &str, uuid: &str, text: &str| {
+            serde_json::json!({"uuid": uuid, "parentUuid": null, "sessionId": id,
+                "timestamp": "2026-08-10T00:00:00Z", "type": "user", "cwd": "/work/qwen",
+                "version": "1", "message": {"role": "user", "parts": [{"text": text}]}})
+            .to_string()
+                + "\n"
+        };
+        let noisy = "019d1234-1234-7234-8234-123456789abc";
+        let only = "019d1234-1234-7234-8234-123456789abd";
+        std::fs::write(
+            chats.join(format!("{noisy}.jsonl")),
+            user(noisy, "u1", "/model")
+                + &user(
+                    noisy,
+                    "u2",
+                    "<environment_context>cwd</environment_context>",
+                )
+                + &user(noisy, "u3", "real ask"),
+        )
+        .unwrap();
+        std::fs::write(
+            chats.join(format!("{only}.jsonl")),
+            user(only, "u1", "/compact"),
+        )
+        .unwrap();
+        let sessions = scan_from_roots(&[root.join("projects")]).unwrap();
+        let summaries = |id: &str| {
+            sessions
+                .iter()
+                .find(|session| session.session_id == id)
+                .unwrap()
+                .summaries
+                .clone()
+        };
+        assert_eq!(summaries(noisy), ["real ask"]);
+        assert_eq!(summaries(only), ["/compact"]);
         let _ = std::fs::remove_dir_all(root);
     }
 

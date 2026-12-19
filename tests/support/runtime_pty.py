@@ -32,14 +32,15 @@ HANDOFF = b"AGF_PTY_SYNTHETIC_HANDOFF"
 EXITED = b"AGF_PTY_CHILD_EXITED"
 STEP_TIMEOUT = 8.0
 OUTPUT_LIMIT = 2 * 1024 * 1024
-# SLT 0.25's gray ramp is 232 + (channel - 8) // 10: 59 -> 237,
-# 228 -> 254. The latter resolves to exactly #e4e4e4 in standard xterm-256.
+# SLT 0.27 maps RGB to the nearest xterm-256 entry, cube or grey ramp
+# (standard xterm values): page 181b1d -> 234 #1c1c1c and f5f7f7 -> 255
+# #eeeeee; selection 3b3b3b -> 237 #3a3a3a and e4e4e4 -> 254 #e4e4e4.
 HIGHLIGHT_BACKGROUNDS = {"3b3b3b", "3a3a3a", "e4e4e4"}
 SELECTION_BACKGROUNDS = {"dark": "3b3b3b", "light": "e4e4e4",
                         "dark_256": "3a3a3a", "light_256": "e4e4e4",
                         "dark_basic": "black", "light_basic": "white"}
 PAGE_BACKGROUNDS = {"dark": "181b1d", "light": "f5f7f7",
-                   "dark_256": "000000", "light_256": "ffffff",
+                   "dark_256": "1c1c1c", "light_256": "eeeeee",
                    "dark_basic": "black", "light_basic": "white"}
 BASIC_APPEARANCES = {"dark_basic", "light_basic"}
 COLOR_ROLES = {
@@ -47,14 +48,20 @@ COLOR_ROLES = {
              "accent": "58cdcf", "danger": "f58b8b"},
     "light": {"selection_text": "202020", "selection_muted": "525252",
               "accent": "00686f", "danger": "ac2930"},
-    "dark_256": {"selection_text": "ffffff", "selection_muted": "bcbcbc",
+    "dark_256": {"selection_text": "ffffff", "selection_muted": "c6c6c6",
                  "accent": "5fd7d7", "danger": "ff8787"},
     "light_256": {"selection_text": "1c1c1c", "selection_muted": "4e4e4e",
-                  "accent": "005f5f", "danger": "af0000"},
+                  "accent": "005f5f", "danger": "af005f"},
     "no_color": dict.fromkeys(("selection_text", "selection_muted", "accent", "danger"), "default"),
     "dark_basic": dict.fromkeys(("selection_text", "selection_muted", "accent", "danger"), "white"),
     "light_basic": dict.fromkeys(("selection_text", "selection_muted", "accent", "danger"), "black"),
 }
+# The Browse status line ("  3/3 | Name/path | ..."). The bare count is not
+# enough: fixture paths are "/tmp/<random digits>/3001...", so a screen that
+# shows a path (actions, details, groups) contains "3/3" one time in ten, and
+# the Details header contains "session 3/3 |". The status line alone starts
+# its count after two spaces.
+BROWSE_COUNT = "  3/3 |"
 SESSION_ID = "pty-id ' ; printf UNEXPECTED_EXECUTION ; $HOME"
 CONVERSATION_ID = "c96a140c-d4c0-4996-9b9b-03a0468b1fcc"
 PROVIDERS = ("claude", "codex", "grok", "kimi", "qwen", "opencode", "pi", "omp",
@@ -662,10 +669,36 @@ class PtyRun:
         self.send(data)
         self.selected(label, after, phase)
 
-    def marked_input(self, data, label, phase):
+    def marked_row(self):
+        """(row, text) of the first row carrying the ``>`` marker, if any."""
+        if self.screen.completed is None:
+            return None
+        for row, line in enumerate(self.screen.completed[3].splitlines()):
+            if line.lstrip().startswith(">"):
+                return row, line
+        return None
+
+    def marked_input(self, data, label, phase, moves=False):
+        """Send ``data`` and wait until the marked row shows ``label`` and has
+        changed (moved to another row when ``moves``).
+
+        Waiting for a new frame alone is not enough: idle frames keep
+        completing, and one painted before the key arrives still marks the old
+        row, which an empty or repeated label would accept.
+        """
+        before = self.marked_row()
         after = self.mark_frame()
         self.send(data)
-        self.wait(lambda: self.screen.is_marked(label, after[1]), phase)
+
+        def changed():
+            if not self.screen.is_marked(label, after[1]):
+                return False
+            now = self.marked_row()
+            if before is None or now is None:
+                return now is not None
+            return now[0] != before[0] if moves else now != before
+
+        self.wait(changed, phase)
 
     def assert_absent(self, text):
         assert self.screen.completed is not None
@@ -901,7 +934,7 @@ def fake_provider():
 def verify_theme_case(case, run, fixture):
     if case == "theme_settings":
         run.theme_selection("dark", "PTY_FIXTURE_ONLY")
-        run.resize(40, 12, ["3/3"])
+        run.resize(40, 12, [BROWSE_COUNT])
         run.input_frame(F1, ["Help & Settings"], "open Help before choosing appearance")
         run.setting_input(b"\t", "Search scope", "Names and paths", "open Settings")
         run.setting_input(DOWN, "History entries", "5", "select History entries")
@@ -923,7 +956,7 @@ def verify_theme_case(case, run, fixture):
         run.setting_input(b" ", "Appearance", "Dark", "compact Space cycles Auto to Dark")
         run.setting_input(b"\r", "Appearance", "Light", "compact Enter selects Light")
         run.theme_selection("light", "Appearance")
-        run.input_frame(b"\x1b", ["3/3"], "appearance changes return to the same Browse")
+        run.input_frame(b"\x1b", [BROWSE_COUNT], "appearance changes return to the same Browse")
         run.theme_selection("light")
         assert 'appearance = "light"' in fixture.config.read_text(encoding="utf-8")
         assert run.background_replies == 0, "appearance must not add terminal background queries"
@@ -936,7 +969,7 @@ def verify_theme_case(case, run, fixture):
     run.theme_snapshot("browse")
     run.input_frame(b"\r", ["Pin Session"], "open actions to pin the isolated Claude session")
     run.theme_selection(appearance, "1) Resume Session")
-    run.input_frame(b"5", [">*", "3/3"], "pin without executing the provider")
+    run.input_frame(b"5", [">*", BROWSE_COUNT], "pin without executing the provider")
     run.theme_selection(appearance, "PTY_FIXTURE_ONLY")
     run.theme_token(appearance, "*", "selection_text", selected=True)
     if appearance in BASIC_APPEARANCES:
@@ -952,7 +985,7 @@ def verify_theme_case(case, run, fixture):
     run.theme_selection(appearance, "PTY_LITERAL_?[]")
     run.search(LEFT + b"x", "?[x]", "0/3", "palette preserves Left/caret editing", caret=3)
     run.search(b"\x7f" + RIGHT, "?[]", "1/3", "palette preserves Right/caret editing")
-    run.input_frame(b"\x15", ["3/3"], "clear theme query")
+    run.input_frame(b"\x15", [BROWSE_COUNT], "clear theme query")
     # Punctuation's best match can be in the duplicate full path. This query
     # has visible project-name positions, so every matched glyph must underline.
     run.search(b"PTY_LITERAL", "PTY_LITERAL", "1/3", "visible project match keeps its underline")
@@ -962,14 +995,14 @@ def verify_theme_case(case, run, fixture):
             start = line.index("PTY_LITERAL")
             assert all(cell.underscore for cell in run.screen.completed_cells[row][start:start + 11]), \
                 "visible query matches lost their non-color underline"
-    run.input_frame(b"\x15", ["3/3"], "clear highlighted query")
+    run.input_frame(b"\x15", [BROWSE_COUNT], "clear highlighted query")
     for width, height in ((40, 12), (20, 8), (80, 12)):
-        run.resize(width, height, ["3/3"])
+        run.resize(width, height, [BROWSE_COUNT])
         run.theme_selection(appearance)
         run.footer(["Enter", "F1", "Esc"])
         run.theme_token(appearance, "*", "selection_text", selected=True)
         run.theme_snapshot("browse_{}x{}".format(width, height))
-    run.resize(96, 24, ["3/3", "PTY_FIXTURE_ONLY"])
+    run.resize(96, 24, [BROWSE_COUNT, "PTY_FIXTURE_ONLY"])
     run.input_frame(b"\r", ["Resume Session"], "theme Enter opens actions without launching")
     run.theme_selection(appearance, "1) Resume Session")
     assert assert_marker_roles(run.screen, appearance)["menu_number"] >= 2
@@ -983,28 +1016,28 @@ def verify_theme_case(case, run, fixture):
     run.theme_selection(appearance, "acceptEdits")
     run.theme_snapshot("permissions")
     run.input_frame(b"\x1b", ["Resume Session"], "Escape backs out of the permission picker")
-    run.input_frame(b"\x1b", ["3/3"], "Escape restores Browse without launching")
+    run.input_frame(b"\x1b", [BROWSE_COUNT], "Escape restores Browse without launching")
     run.input_frame(b"\x07", ["Project View"], "group headers keep a non-color selection marker")
     selected = run.theme_selection(appearance)
     if "\u25b8" in selected:
-        run.input_frame(b" ", ["Project View", "\u25be"], "expand the selected group")
-    run.marked_input(DOWN, "", "group child keeps a selection marker")
+        run.marked_input(b" ", "\u25be", "expand the selected group")
+    run.marked_input(DOWN, "", "group child keeps a selection marker", moves=True)
     selected = run.theme_selection(appearance)
     assert "\u2514\u2500" in selected or "\u251c\u2500" in selected, "Down did not select a group child"
     assert_grouped_roles(run.screen, appearance, brands)
     run.theme_snapshot("grouped_claude")
     for _ in range(6):
-        run.marked_input(DOWN, "", "inspect the next grouped row's color roles")
+        run.marked_input(DOWN, "", "inspect the next grouped row's color roles", moves=True)
         selected = run.theme_selection(appearance)
         if "\u25b8" in selected:
-            run.input_frame(b" ", ["Project View", "\u25be"], "expand another provider's group")
+            run.marked_input(b" ", "\u25be", "expand another provider's group")
             run.theme_selection(appearance)
         if "codex" in selected:
             break
     assert "codex" in selected, "group navigation did not reach the isolated Codex child"
     assert assert_grouped_roles(run.screen, appearance, brands) == {"claude", "codex"}
     run.theme_snapshot("grouped_codex")
-    run.input_frame(b"\x1b", ["3/3"], "group Escape returns to Browse")
+    run.input_frame(b"\x1b", [BROWSE_COUNT], "group Escape returns to Browse")
     run.input_frame(F1, ["Help & Settings"], "theme F1 opens Help")
     run.marked_input(b"\t", "Search scope", "Settings remains recognizable in every palette")
     run.theme_selection(appearance, "Search scope")
@@ -1017,7 +1050,7 @@ def verify_theme_case(case, run, fixture):
     run.footer(["Enter", "Esc"])
     run.theme_snapshot("settings-20x8")
     run.resize(96, 24, ["Appearance"])
-    run.input_frame(b"\x1b", ["3/3"], "Help Escape restores Browse")
+    run.input_frame(b"\x1b", [BROWSE_COUNT], "Help Escape restores Browse")
     run.input_frame(b"\x04", ["DELETE MODE", "0 selected"], "bulk row has a selection marker")
     run.theme_selection(appearance)
     run.input_frame(b" ", ["1 selected", "[x]"], "checked row keeps a neutral pointer and red checkbox")
@@ -1027,7 +1060,7 @@ def verify_theme_case(case, run, fixture):
     run.theme_selection(appearance)
     run.theme_token(appearance, "[x]", "danger", selected=True)
     run.theme_snapshot("bulk_checked")
-    run.marked_input(DOWN, "", "checked unselected row keeps its red checkbox")
+    run.marked_input(DOWN, "PTY_OTHER_01", "checked unselected row keeps its red checkbox", moves=True)
     run.theme_selection(appearance)
     run.theme_token(appearance, "[x]", "danger", selected=False)
     run.input_frame(b"\r", ["Delete 1 sessions?"], "theme confirms destructive scope without acting")
@@ -1038,7 +1071,7 @@ def verify_theme_case(case, run, fixture):
     run.theme_token(appearance, "Yes, delete all", "danger", selected=True)
     run.theme_snapshot("delete_confirm")
     run.input_frame(b"\x1b", ["DELETE MODE", "1 selected"], "Escape cancels destructive choice")
-    run.input_frame(b"\x1b", ["3/3"], "leave bulk selection")
+    run.input_frame(b"\x1b", [BROWSE_COUNT], "leave bulk selection")
     if appearance in BASIC_APPEARANCES:
         # Only the fixture's config is obstructed; provider stores remain read-only.
         fixture.config.unlink()
@@ -1100,7 +1133,7 @@ def verify_ui_case(case, run, fixture):
         run.search(LEFT + b"x", "?[x]", "0/3", "Left edits the search caret", caret=3)
         run.search(b"\x7f" + RIGHT + b"x", "?[]x", "0/3", "Right edits the search caret")
         run.search(b"\x7f", "?[]", "1/3", "Backspace restores the literal match")
-        run.input_frame(b"\x15", ["3/3"], "clear literal query")
+        run.input_frame(b"\x15", [BROWSE_COUNT], "clear literal query")
         run.input_frame(F3, ["DETAIL_09"], "F3 wraps to the previous summary")
         run.input_frame(F4, ["PTY_FIXTURE_ONLY"], "F4 selects the next summary")
         run.search(b"DETAIL_01", "DETAIL_01", "0/3", "summaries are excluded by default")
@@ -1110,7 +1143,7 @@ def verify_ui_case(case, run, fixture):
                 "f3_f4_summary_cycle": True, "summary_search_opt_in": True}
 
     if case == "help_compact":
-        run.resize(40, 12, ["3/3"])
+        run.resize(40, 12, [BROWSE_COUNT])
         run.input_frame(F1, ["Help & Settings", "Keys", "Settings"], "F1 opens compact help")
         top = run.screen.completed[3]
         for key, name in ((PAGE_DOWN, "PageDown"), (PAGE_UP, "PageUp"),
@@ -1142,17 +1175,17 @@ def verify_ui_case(case, run, fixture):
         run.setting_input(b" ", "Search scope", "Names and paths", "20x8 Space disables summary search")
         run.resize(40, 12, ["Search scope", "Names and paths"])
         run.input_frame(b"\x1b[Z", ["[Keys] / Settings"], "Shift-Tab returns to Keys")
-        run.input_frame(F1, ["3/3"], "F1 returns from Help")
+        run.input_frame(F1, [BROWSE_COUNT], "F1 returns from Help")
         run.input_frame(b"\r", ["Resume Session"], "open actions before global Help")
         run.input_frame(F1, ["Help & Settings"], "global F1 opens Help from actions")
         run.input_frame(b"\x1b", ["Resume Session"], "Help Escape restores the calling mode")
-        run.input_frame(b"\x1b", ["3/3"], "Escape returns actions to Browse")
+        run.input_frame(b"\x1b", [BROWSE_COUNT], "Escape returns actions to Browse")
         return {"help_40x12_keys_scroll": True, "settings_all_fields_reachable": True,
                 "settings_toggle_count_controls": True, "settings_scope_toggle_20x8": True,
                 "global_f1_return_mode": True}
 
     if case == "details_scroll":
-        run.resize(40, 12, ["3/3"])
+        run.resize(40, 12, [BROWSE_COUNT])
         run.input_frame(b"\x0c", ["Session Detail", "PTY_LITERAL_?[]"], "Ctrl-L opens long details")
         run.assert_absent("DETAILS_END_09")
         top = run.screen.completed[3]
@@ -1171,11 +1204,11 @@ def verify_ui_case(case, run, fixture):
         run.input_frame(F1, ["Help & Settings"], "global Help opens from Details")
         run.input_frame(F1, ["Session Detail", "PTY_LITERAL_?[]"], "F1 restores Details")
         run.input_frame(b"\r", ["Resume Session"], "Details Enter still opens actions")
-        run.input_frame(b"\x1b", ["3/3"], "leave actions without launching")
+        run.input_frame(b"\x1b", [BROWSE_COUNT], "leave actions without launching")
         run.input_frame(b"\x0c", ["Session Detail"], "reopen details for Left-back")
-        run.input_frame(LEFT, ["3/3"], "Details Left returns to Browse")
+        run.input_frame(LEFT, [BROWSE_COUNT], "Details Left returns to Browse")
         run.input_frame(b"\x0c", ["Session Detail"], "reopen details for Escape-back")
-        run.input_frame(b"\x1b", ["3/3"], "Details Escape returns to Browse")
+        run.input_frame(b"\x1b", [BROWSE_COUNT], "Details Escape returns to Browse")
         return {"details_40x12_wrapped_tail": True, "details_key_wheel_scroll": True,
                 "details_up_down_session_cycle": True, "details_enter_left_escape": True}
 
@@ -1186,14 +1219,14 @@ def verify_ui_case(case, run, fixture):
             footer = run.screen.completed[3].splitlines()[-1]
             assert "?" not in footer and "[ or ]" not in footer, "obsolete Browse shortcut labels"
             assert "\u2026" not in footer and not footer.rstrip().endswith("..."), "footer keys were truncated"
-        run.resize(20, 8, ["3/3"])
+        run.resize(20, 8, [BROWSE_COUNT])
         run.footer(["Enter", "F1", "Esc"])
         run.assert_absent("Resize terminal")
         run.resize(20, 7, ["Resize terminal"], rule=False)
         run.footer(["Esc"])
         run.input_frame(b"\r", ["Resize terminal"], "undersized viewport cannot activate hidden actions")
         run.assert_absent("Resume Session")
-        run.resize(120, 12, ["3/3"])
+        run.resize(120, 12, [BROWSE_COUNT])
         run.input_frame(F1, ["Help & Settings"], "inspect wide Help binding labels")
         labels = set()
         for _ in range(8):
@@ -1205,7 +1238,7 @@ def verify_ui_case(case, run, fixture):
             if run.screen.completed[3] == before:
                 break
         assert labels == {"F1", "F2", "F3", "F4", "Ctrl+L", "Ctrl+U", "Ctrl+G", "Ctrl+S", "Ctrl+D"}, labels
-        run.input_frame(b"\x1b", ["3/3"], "Help Escape returns to Browse")
+        run.input_frame(b"\x1b", [BROWSE_COUNT], "Help Escape returns to Browse")
         return {"footer_whole_essential_keys": True, "widths": [20, 39, 40, 80, 120],
                 "help_binding_labels": True, "minimum_20x8_supported": True,
                 "undersized_actions_disabled": True}

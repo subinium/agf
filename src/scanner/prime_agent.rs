@@ -4,9 +4,11 @@ use serde_json::Value;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::scanner::prompt::{self, Prompt};
 use crate::scanner::{
     collapse_whitespace, for_each_bounded_line_with_overflow, project_name_from_path, truncate,
 };
+use crate::time::parse_rfc3339_ms;
 
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -49,6 +51,8 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
     let mut header_timestamp = 0;
     let mut last_activity = 0;
     let mut summaries = Vec::new();
+    // First slash command, shown only when the session has no real prompt.
+    let mut command = None;
     let mut name = None;
     let mut git_branch = None;
     let mut message_count = 0u64;
@@ -81,10 +85,7 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
                     let role = json_string_from_prefix(line, "role");
                     if matches!(role.as_deref(), Some("user" | "assistant"))
                         && let Some(timestamp) = json_string_from_prefix(line, "timestamp")
-                            .and_then(|timestamp| {
-                                chrono::DateTime::parse_from_rfc3339(&timestamp).ok()
-                            })
-                            .map(|timestamp| timestamp.timestamp_millis())
+                            .and_then(|timestamp| parse_rfc3339_ms(&timestamp))
                     {
                         last_activity = last_activity.max(timestamp);
                     }
@@ -142,11 +143,21 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
                             .unwrap_or_else(|| iso_timestamp(&value));
                         last_activity = last_activity.max(message_time);
                     }
-                    if role == Some("user")
-                        && summaries.len() < 10
-                        && let Some(text) = content_text(message.get("content"))
-                    {
-                        summaries.push(truncate(&collapse_whitespace(&text), 200));
+                    if role == Some("user") && summaries.len() < 10 {
+                        match content_text(message.get("content"))
+                            .as_deref()
+                            .and_then(prompt::classify)
+                        {
+                            Some(Prompt::Real(text)) => {
+                                summaries.push(truncate(&collapse_whitespace(&text), 200));
+                            }
+                            Some(Prompt::Command(text)) => {
+                                command.get_or_insert_with(|| {
+                                    truncate(&collapse_whitespace(&text), 200)
+                                });
+                            }
+                            None => {}
+                        }
                     }
                 }
                 Some("session_info") => {
@@ -191,6 +202,9 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
     let (Some(session_id), Some(project_path)) = (session_id, cwd) else {
         return Ok(None);
     };
+    if summaries.is_empty() {
+        summaries.extend(command);
+    }
     if let Some(name) = name {
         summaries.insert(0, name);
     }
@@ -258,8 +272,7 @@ fn iso_timestamp(value: &Value) -> i64 {
     value
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-        .map(|timestamp| timestamp.timestamp_millis())
+        .and_then(parse_rfc3339_ms)
         .unwrap_or(0)
 }
 
@@ -322,6 +335,31 @@ mod tests {
         assert_eq!(session.git_branch.as_deref(), Some("feature"));
         assert_eq!(session.recap.as_deref(), Some("recap: finished"));
         assert_eq!(session.timestamp, 1_785_542_402_000);
+    }
+
+    #[test]
+    fn user_prompts_skip_commands_and_injected_context() {
+        let header = r#"{"type":"session","version":3,"id":"prime-id","timestamp":"2026-08-01T00:00:00Z","cwd":"/tmp/project"}"#;
+        let user = |id: &str, text: &str| {
+            serde_json::json!({"type": "message", "id": id, "parentId": null,
+                "timestamp": "2026-08-01T00:00:01Z",
+                "message": {"role": "user", "content": text, "timestamp": 1785542401000_i64}})
+            .to_string()
+        };
+        let lines = [
+            header.to_string(),
+            user("a", "/model"),
+            user("b", "<system-reminder>ctx</system-reminder>"),
+            user("c", "real ask"),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let session = parse_session(&fixture("noise", &lines)).unwrap().unwrap();
+        assert_eq!(session.summaries, ["real ask"]);
+
+        let only = [header.to_string(), user("a", "/compact")];
+        let only: Vec<&str> = only.iter().map(String::as_str).collect();
+        let session = parse_session(&fixture("command", &only)).unwrap().unwrap();
+        assert_eq!(session.summaries, ["/compact"]);
     }
 
     #[test]

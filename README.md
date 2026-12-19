@@ -9,8 +9,9 @@
 
 `agf` is a local-first fuzzy finder for AI coding-agent sessions.
 Search the sessions your terminal agents already keep locally, then resume the right one in a keystroke.
-Browse sessions from **16 agents**, including **Muse Code**, Claude Code, Codex,
-Antigravity, Grok Build, Kimi Code, Qwen Code, Gemini, and Cursor CLI.
+Browse sessions from **24 agents**, including **Muse Code**, Claude Code, Codex,
+GitHub Copilot CLI, Goose, Antigravity, Grok Build, Kimi Code, Qwen Code, Gemini,
+Cursor CLI, Cline, and Kilo Code.
 
 ![agf demo](./assets/demo.gif)
 
@@ -21,7 +22,7 @@ cargo install agf --locked
 agf
 ```
 
-Building with Cargo requires Rust **1.88 or newer** and a C compiler for bundled
+Building with Cargo requires Rust **1.89 or newer** and a C compiler for bundled
 SQLite. `--locked` uses the dependency versions tested with the release.
 Cargo's `Adding ... (available: ...)` lines are version-selection information,
 not build failures; a newer dependency may require an API or Rust-version change.
@@ -111,6 +112,14 @@ Then you either dig through history files or start over.
 | [Hermes](https://github.com/NousResearch/hermes-agent) | `hermes --resume <id>` *(cwd-independent — resumes in your current shell directory)* | `~/.hermes/state.db` |
 | [Oh My Pi](https://github.com/can1357/oh-my-pi) | `omp --resume <id>` | `~/.omp/agent/sessions/<cwd>/*.jsonl` |
 | [Yolop](https://github.com/everruns/yolop) | `yolop --session <id>` | Platform data directory under `yolop/sessions/` |
+| [Goose](https://github.com/aaif-goose/goose) | `goose session --resume --session-id <id>` | `~/.local/share/goose/sessions/sessions.db` |
+| [GitHub Copilot CLI](https://github.com/github/copilot-cli) | `copilot --resume=<id>` | `~/.copilot/session-store.db` + `~/.copilot/session-state/<id>/` |
+| [Auggie](https://docs.augmentcode.com/cli/overview) | `auggie --session <id>` | `~/.augment/sessions-v2/<cwd>/<id>.jsonl` |
+| [Kilo Code](https://github.com/Kilo-Org/kilocode) | `kilo -s <id>` | `~/.local/share/kilo/kilo.db` |
+| [Cline](https://github.com/cline/cline) | `cline --id <id>` | `~/.cline/data/db/sessions.db` |
+| [Crush](https://github.com/charmbracelet/crush) | `crush -s <id>` | `~/.local/share/crush/projects.json` + each project's `.crush/crush.db` |
+| [Mistral Vibe](https://github.com/mistralai/mistral-vibe) | `vibe --resume <id>` | `~/.vibe/logs/session/unified/<id>/meta.json` |
+| [Factory Droid](https://docs.factory.ai/cli/getting-started/overview) | `droid --resume <id>` | `~/.factory/sessions/<cwd>/<id>.jsonl` |
 
 <details>
 <summary>Full session storage paths</summary>
@@ -133,6 +142,14 @@ Then you either dig through history files or start over.
 | Antigravity | SQLite + JSONL | `~/.gemini/antigravity-cli/conversation_summaries.db` (metadata)<br>`brain/<id>/.system_generated/logs/transcript.jsonl` (bounded prompt preview) |
 | Hermes | SQLite | `~/.hermes/state.db` (sessions + messages)<br>JSON dumps in `~/.hermes/sessions/session_<id>.json`<br>Hermes is cwd-independent — resume runs in your current shell directory |
 | Yolop | JSONL + JSON | macOS: `~/Library/Application Support/yolop/sessions/<id>/`<br>Linux: `$XDG_DATA_HOME/yolop/sessions/<id>/`<br>Windows: `%APPDATA%\yolop\sessions\<id>\` |
+| Goose | SQLite | `${XDG_DATA_HOME:-~/.local/share}/goose/sessions/sessions.db` on Linux and macOS, `%APPDATA%\Block\goose\data\sessions\sessions.db` on Windows<br>Legacy pre-1.10 `<id>.jsonl` files in the same folder are ignored (Goose imports them) |
+| GitHub Copilot CLI | SQLite + JSONL/YAML | `~/.copilot/session-store.db` (index)<br>`~/.copilot/session-state/<id>/events.jsonl` (bounded prompt/cwd read) and `workspace.yaml` for folders the index does not list |
+| Auggie | JSONL | `~/.augment/sessions-v2/--<encoded-cwd>--/<id>.jsonl` (pi format; `<id>.files/` folders and 0.x `sessions/*.json` are skipped) |
+| Kilo Code | SQLite | `${XDG_DATA_HOME:-~/.local/share}/kilo/kilo.db` (never OpenCode's database); dev-channel `kilo-<channel>.db` files are not scanned |
+| Cline | SQLite | `~/.cline/data/db/sessions.db` (shared with the IDE extensions; only CLI sessions are listed) |
+| Crush | JSON + SQLite | `${XDG_DATA_HOME:-~/.local/share}/crush/projects.json` (`%LOCALAPPDATA%\crush\` on Windows) lists each project's `<data_dir>/crush.db` |
+| Mistral Vibe | JSON | `~/.vibe/logs/session/unified/<id>/meta.json` (legacy 2.x `session_*` folders are skipped) |
+| Factory Droid | JSONL | `~/.factory/sessions/<encoded-cwd>/<id>.jsonl`, or flat `~/.factory/sessions/<id>.jsonl` before 0.26.7 |
 
 </details>
 
@@ -148,6 +165,14 @@ Then you either dig through history files or start over.
 | Muse Code | `XDG_DATA_HOME` (including macOS); relative roots are resolved before changing directory |
 | pi | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
 | Hermes | `HERMES_HOME`; native Windows defaults to `%APPDATA%/hermes` |
+| Goose | Absolute `GOOSE_PATH_ROOT` (`$GOOSE_PATH_ROOT/data`), absolute `XDG_DATA_HOME` |
+| GitHub Copilot CLI | `COPILOT_HOME` |
+| Auggie | `AUGGIE_CODING_AGENT_DIR`, then `AUGMENT_CACHE_DIR` |
+| Kilo Code | `XDG_DATA_HOME`, `KILO_DB` (absolute, or relative to the Kilo data directory) |
+| Cline | `CLINE_DIR`, `CLINE_DATA_DIR`, `CLINE_DB_DATA_DIR` (`CLINE_SESSION_DATA_DIR` is kept for resume) |
+| Crush | `CRUSH_GLOBAL_DATA`, `XDG_DATA_HOME` |
+| Mistral Vibe | `VIBE_HOME`, `VIBE_SESSION_LOGGING__SAVE_DIR`, `[session_logging] save_dir` in `$VIBE_HOME/config.toml` |
+| Factory Droid | `FACTORY_HOME_OVERRIDE` (`$FACTORY_HOME_OVERRIDE/.factory`) |
 
 Existing Grok, Kimi, Qwen, Kiro and Prime Agent overrides remain supported.
 Resuming freezes the resolved executable and applicable storage roots before
@@ -180,7 +205,8 @@ Also supports Unicode/CJK search, mouse navigation, agent filters, permission/ap
 |:---|:---|
 | Type text, including `?`, `[` and `]` | Edit fuzzy search |
 | `←` `→` | Move the search caret |
-| `↑` `↓` / `Ctrl+K` `Ctrl+J` | Navigate |
+| `↑` `↓` / `Ctrl+P` `Ctrl+N` | Navigate |
+| `PgUp` / `PgDn`, `Ctrl+Home` / `Ctrl+End` | Page / first / last session |
 | `Enter` | Open action menu |
 | `Tab` / `Shift+Tab` | Cycle agent filter |
 | `Ctrl+L` | Session details |
@@ -230,8 +256,10 @@ the terminal background or continuously track the terminal's theme.
 | Key | Action |
 |:---|:---|
 | Type text, including `?`, `[` and `]` | Edit fuzzy search |
-| `←` `→` | Move the search caret without opening details |
-| `↑` `↓` / `Ctrl+K` `Ctrl+J` | Navigate |
+| `←` `→`, `Home` / `End` | Move the search caret without opening details |
+| `↑` `↓` / `Ctrl+P` `Ctrl+N` / `Ctrl+K` `Ctrl+J` | Navigate |
+| `PgUp` / `PgDn` | Move one page |
+| `Ctrl+Home` / `Ctrl+End` | First / last session |
 | Mouse wheel | Navigate sessions |
 | `F3` / `F4` | Previous / next session summary |
 | `Enter` | Open action menu |
@@ -254,7 +282,7 @@ the terminal background or continuously track the terminal's theme.
 | `↑` `↓` | Select a Settings field |
 | `Enter` / `Space` | Toggle the selected setting or cycle Appearance |
 | `+` / `-` | Increase / decrease the selected summary count |
-| `Esc` / `F1` | Return to the mode that opened Help |
+| `Esc` / `F1` / `←` / `Backspace` | Return to the mode that opened Help |
 
 `F1` opens Help from any mode without activating the selected action.
 `Ctrl+C` exits the TUI from any mode.
@@ -263,19 +291,20 @@ the terminal background or continuously track the terminal's theme.
 
 | Key | Action |
 |:---|:---|
-| `↑` `↓` | Previous / next session |
+| `↑` `↓` / `Ctrl+P` `Ctrl+N` | Previous / next session |
 | `PgUp` / `PgDn`, `Home` / `End`, mouse wheel | Scroll the current session's contents |
-| `Enter` | Open the current session's action menu |
-| `Esc` / `←` | Return to Browse |
+| `Enter` / `→` | Open the current session's action menu |
+| `Esc` / `←` / `Backspace` | Return to Browse |
 
 ### Action Menu
 
 | Key | Action |
 |:---|:---|
-| `↑` `↓` / `Tab` / `Shift+Tab` | Select an action |
-| `Enter` | Activate the selected action |
+| `↑` `↓` / `Tab` / `Shift+Tab` / `j` `k` | Select an action; wraps at either end |
+| `PgUp` / `PgDn`, `Home` / `End` | Page / first / last action |
+| `Enter` / `→` | Activate the selected action |
 | `1`-`9` | Activate a numbered action |
-| `Esc` | Return to Browse |
+| `Esc` / `←` / `Backspace` | Return to Browse |
 
 ### Bulk Delete (`Ctrl+D`)
 
@@ -283,6 +312,7 @@ the terminal background or continuously track the terminal's theme.
 |:---|:---|
 | `Space` | Toggle selection + move down |
 | `↑` `↓` / `Ctrl+K` `Ctrl+J` | Navigate |
+| `PgUp` / `PgDn`, `Home` / `End`, mouse wheel | Page / first / last session |
 | `Enter` | Confirm deletion (when items selected) |
 | `Esc` | Cancel and return to browse |
 
@@ -292,13 +322,16 @@ the terminal background or continuously track the terminal's theme.
 |:---|:---|
 | Arrow keys | Choose delete or cancel |
 | `Enter` | Confirm the selected choice |
-| `Esc` | Back without deleting |
+| `Esc` / `Backspace` | Back without deleting |
 
 ### Project Groups (`Ctrl+G`)
 
 | Key | Action |
 |:---|:---|
 | `↑` `↓` | Navigate groups and sessions |
+| `PgUp` / `PgDn`, `Home` / `End`, mouse wheel | Page / first / last row |
+| `→` | Expand a group; on an open group, move to its first session |
+| `←` | Collapse a group; on a session, move to its group |
 | `Enter` / `Space` on a group | Expand / collapse the group |
 | `Enter` on a session | Open action menu |
 | `Ctrl+L` on a session | Open session details |
@@ -308,19 +341,32 @@ the terminal background or continuously track the terminal's theme.
 
 | Key | Action |
 |:---|:---|
-| `↑` `↓` / `Tab` / `Shift+Tab` | Select an agent; wraps through the full list |
+| `↑` `↓` / `Tab` / `Shift+Tab` / `j` `k` | Select an agent; wraps through the full list |
+| `PgUp` / `PgDn`, `Home` / `End` | Page / first / last agent |
 | `1`-`9` | Open the numbered agent's permission/approval mode picker |
-| `Enter` | Open the selected agent's permission/approval mode picker |
-| `Esc` | Return to the action menu |
+| `Enter` / `→` | Open the selected agent's permission/approval mode picker |
+| `Esc` / `←` / `Backspace` | Return to the action menu |
 
 ### Permission / Resume Mode Picker
 
 | Key | Action |
 |:---|:---|
-| `↑` `↓` / `Tab` / `Shift+Tab` | Select a mode |
-| `Enter` | Launch or resume with the selected mode |
+| `↑` `↓` / `Tab` / `Shift+Tab` / `j` `k` | Select a mode; wraps at either end |
+| `Home` / `End` | First / last mode |
+| `Enter` / `→` | Launch or resume with the selected mode |
 | `1`-`9` | Launch or resume with the numbered mode |
-| `Esc` | Return to the agent picker or action menu |
+| `Esc` / `←` / `Backspace` | Return to the agent picker or action menu |
+
+Session lists stop at the first and last row; the short menus wrap around on
+single steps. Page and first/last keys never wrap.
+
+### Watch (`agf watch`)
+
+| Key | Action |
+|:---|:---|
+| `↑` `↓` / `Ctrl+P` `Ctrl+N` / `Ctrl+K` `Ctrl+J` | Navigate |
+| `PgUp` / `PgDn`, `Home` / `End`, mouse wheel | Page / first / last session |
+| `q` / `Esc` | Quit |
 
 </details>
 
@@ -386,7 +432,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 ## Requirements
 
 - macOS, Linux, or Windows (PowerShell 5.1+ / PowerShell 7+)
-- One or more of: `claude`, `codex`, `agy`, `grok`, `kimi`, `qwen`, `prime-agent`, `opencode`, `pi`, `kiro-cli`, `cursor-agent`, `gemini`, `hermes`, `omp`, `yolop`, `muse`
+- One or more of: `claude`, `codex`, `agy`, `grok`, `kimi`, `qwen`, `prime-agent`, `opencode`, `pi`, `kiro-cli`, `cursor-agent`, `gemini`, `hermes`, `omp`, `yolop`, `muse`, `goose`, `copilot`, `auggie`, `kilo`, `cline`, `crush`, `vibe`, `droid`
 
 ## Install from source
 
@@ -401,7 +447,7 @@ agf setup
 
 `agf` works best with agents that store resumable sessions locally.
 
-Direct deletion is intentionally disabled for Prime Agent, Grok Build, Kimi Code, Qwen Code, Gemini, Antigravity, and Muse Code. Their native pickers coordinate active sessions, secondary indexes, or session sidecar/subagent artifacts; deleting only the visible file from AGF could leave corrupted or stale upstream state. For Antigravity, use the deletion action in `agy`'s `/resume` picker.
+Direct deletion is intentionally disabled for Prime Agent, Grok Build, Kimi Code, Qwen Code, Gemini, Antigravity, Muse Code, Goose, GitHub Copilot CLI, Auggie, Kilo Code, Cline, Crush, Mistral Vibe, and Factory Droid. Their native pickers coordinate active sessions, secondary indexes, or session sidecar/subagent artifacts; deleting only the visible file from AGF could leave corrupted or stale upstream state. For Antigravity, use the deletion action in `agy`'s `/resume` picker.
 
 JSON API and MCP metadata can contain private or untrusted text. Summaries are
 opt-in, and project scope limits returned records rather than providing an OS
@@ -414,12 +460,20 @@ are excluded because they are not standalone resume targets. Its session index,
 writer leases and subagent artifacts are never modified. See
 [Muse compatibility notes](docs/muse-code.md) for the verified format and limits.
 
-Providers outside the supported-agent table, including Amp and GitHub Copilot,
+Sessions that Kilo Code, Cline or Mistral Vibe imported from another agent
+(Claude Code, Codex, OpenCode) are not listed again; AGF shows the original.
+Goose scheduled, subagent and hidden sessions, Cline, Crush, Vibe and Droid
+subagents, and archived Goose and Vibe sessions are shown only with
+`--include-non-interactive`. Copilot `-p`, `goose run` and `crush run`
+sessions carry no marker and appear as ordinary sessions. Crush sessions created
+with `crush -D <dir>` resume only with that same flag, which AGF cannot add.
+
+Providers outside the supported-agent table, including Amp and OpenHands,
 do not currently have AGF scanners.
 
 ## Built with
 
-`agf` uses Rust 2024 (MSRV 1.88), [SuperLightTUI 0.25](https://github.com/subinium/SuperLightTUI),
+`agf` uses Rust 2024 (MSRV 1.89), [SuperLightTUI 0.27](https://github.com/subinium/SuperLightTUI),
 and the official [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk).
 The default `mcp` feature can be omitted with `--no-default-features`; the TUI and
 JSON CLI remain available.

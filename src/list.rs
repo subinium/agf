@@ -11,7 +11,12 @@ pub enum OutputFormat {
 }
 
 pub fn list_sessions(sessions: &[Session], format: OutputFormat) -> io::Result<()> {
-    write_sessions(&mut io::stdout().lock(), sessions, format)
+    // Stdout is line-buffered; every format writes line by line.
+    write_sessions(
+        &mut io::BufWriter::with_capacity(64 * 1024, io::stdout().lock()),
+        sessions,
+        format,
+    )
 }
 
 pub fn write_sessions(
@@ -144,26 +149,42 @@ fn print_table(out: &mut impl Write, sessions: &[Session]) -> io::Result<()> {
     writeln!(out)
 }
 
+/// One `agf list --format json` row. Fields are in alphabetical order: the
+/// output used to go through `serde_json::Map` (sorted keys), and scripts may
+/// depend on that byte layout.
+#[derive(serde::Serialize)]
+struct JsonSession<'a> {
+    agent: String,
+    git_branch: Option<&'a str>,
+    interactive: bool,
+    project_name: &'a str,
+    project_path: &'a str,
+    session_id: &'a str,
+    summaries: &'a [String],
+    time: String,
+    timestamp: i64,
+    worktree: Option<&'a str>,
+}
+
 fn print_json(out: &mut impl Write, sessions: &[Session]) -> io::Result<()> {
-    let items: Vec<serde_json::Value> = sessions
+    let items: Vec<JsonSession<'_>> = sessions
         .iter()
-        .map(|s| {
-            serde_json::json!({
-                "agent": s.agent.to_string(),
-                "session_id": s.session_id,
-                "project_name": s.project_name,
-                "project_path": s.project_path,
-                "timestamp": s.timestamp,
-                "time": s.time_display(),
-                "git_branch": s.git_branch,
-                "worktree": s.worktree,
-                "summaries": s.summaries,
-                "interactive": s.interactive,
-            })
+        .map(|s| JsonSession {
+            agent: s.agent.to_string(),
+            git_branch: s.git_branch.as_deref(),
+            interactive: s.interactive,
+            project_name: &s.project_name,
+            project_path: &s.project_path,
+            session_id: &s.session_id,
+            summaries: &s.summaries,
+            time: s.time_display(),
+            timestamp: s.timestamp,
+            worktree: s.worktree.as_deref(),
         })
         .collect();
-    let json = serde_json::to_string_pretty(&items).map_err(io::Error::other)?;
-    writeln!(out, "{json}")
+    // Stream instead of building a `serde_json::Value` tree and a String.
+    serde_json::to_writer_pretty(&mut *out, &items).map_err(io::Error::from)?;
+    writeln!(out)
 }
 
 fn print_csv(out: &mut impl Write, sessions: &[Session]) -> io::Result<()> {
@@ -281,6 +302,27 @@ mod tests {
         let csv = String::from_utf8(out).unwrap();
         assert!(csv.starts_with("project,agent,time,path,session_id,branch\n\"=SUM(1,2)\","));
         assert!(csv.ends_with(",=session,\"feat/a,b\"\n"));
+    }
+
+    #[test]
+    fn json_rows_match_the_former_sorted_value_layout() {
+        let mut out = Vec::new();
+        write_sessions(&mut out, &[session()], OutputFormat::Json).unwrap();
+        let s = session();
+        let expected = serde_json::json!([{
+            "agent": s.agent.to_string(),
+            "session_id": s.session_id,
+            "project_name": s.project_name,
+            "project_path": s.project_path,
+            "timestamp": s.timestamp,
+            "time": s.time_display(),
+            "git_branch": s.git_branch,
+            "worktree": s.worktree,
+            "summaries": s.summaries,
+            "interactive": s.interactive,
+        }]);
+        let expected = format!("{}\n", serde_json::to_string_pretty(&expected).unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 
     #[test]

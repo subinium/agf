@@ -5,6 +5,7 @@ use walkdir::WalkDir;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::scanner::prompt::{self, Prompt};
 use crate::scanner::{first_line_truncated, for_each_bounded_line, project_name_from_path};
 
 const SUMMARY_MAX_CHARS: usize = 120;
@@ -38,6 +39,18 @@ pub(crate) fn scan_from(
     agent: Agent,
     max_depth: Option<usize>,
 ) -> Result<Vec<Session>, AgfError> {
+    scan_from_with(sessions_dir, agent, max_depth, |_, _| {})
+}
+
+/// [`scan_from`], calling `refine` with each parsed session and the
+/// transcript it was read from, so pi-based scanners can read more from that
+/// same file instead of rebuilding its path from untrusted header fields.
+pub(crate) fn scan_from_with(
+    sessions_dir: &Path,
+    agent: Agent,
+    max_depth: Option<usize>,
+    mut refine: impl FnMut(&Path, &mut Session),
+) -> Result<Vec<Session>, AgfError> {
     if !sessions_dir.exists() {
         return Ok(Vec::new());
     }
@@ -55,7 +68,8 @@ pub(crate) fn scan_from(
             continue;
         }
 
-        if let Some(session) = parse_session(path, agent)? {
+        if let Some(mut session) = parse_session(path, agent)? {
+            refine(path, &mut session);
             sessions.push(session);
         }
     }
@@ -69,15 +83,15 @@ pub(crate) fn scan_from(
 
 fn parse_session(path: &Path, agent: Agent) -> Result<Option<Session>, AgfError> {
     let mut header = None;
-    let mut summaries = Vec::new();
+    let mut prompts = Vec::new();
     let read_ok = for_each_bounded_line(path, MAX_PARSE_BYTES, MAX_LINE_BYTES, |line| {
         if let Ok(value) = serde_json::from_slice::<Value>(line) {
             if header.is_none() && value.get("type").and_then(Value::as_str) == Some("session") {
                 header = serde_json::from_slice::<PiSessionHeader>(line).ok();
             }
 
-            if let Some(summary) = extract_user_summary(&value) {
-                summaries.push(summary);
+            if let Some(prompt) = extract_user_summary(&value) {
+                prompts.push(prompt);
             }
         }
     });
@@ -103,8 +117,7 @@ fn parse_session(path: &Path, agent: Agent) -> Result<Option<Session>, AgfError>
     // recently-used old session sorts by when it was last touched, not created.
     let header_ts = header
         .timestamp
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
-        .map(|dt| dt.timestamp_millis());
+        .and_then(|t| crate::time::parse_rfc3339_ms(&t));
     let file_mtime = path
         .metadata()
         .and_then(|m| m.modified())
@@ -116,6 +129,9 @@ fn parse_session(path: &Path, agent: Agent) -> Result<Option<Session>, AgfError>
     let timestamp = header_ts.max(file_mtime).unwrap_or(0);
 
     let project_name = project_name_from_path(&cwd);
+    // Slash commands and injected context only label a session that has no
+    // real prompt at all.
+    let summaries = prompt::prefer_real(prompts);
 
     Ok(Some(Session {
         agent,
@@ -131,7 +147,7 @@ fn parse_session(path: &Path, agent: Agent) -> Result<Option<Session>, AgfError>
     }))
 }
 
-fn extract_user_summary(value: &Value) -> Option<String> {
+fn extract_user_summary(value: &Value) -> Option<Prompt> {
     if value.get("type").and_then(Value::as_str) != Some("message") {
         return None;
     }
@@ -141,18 +157,27 @@ fn extract_user_summary(value: &Value) -> Option<String> {
         return None;
     }
 
-    extract_text_content(message.get("content")?)
+    let mut parts = Vec::new();
+    collect_text_parts(message.get("content")?, &mut parts);
+    prompt::map_text(prompt::classify_parts(parts)?, |text| {
+        first_line_truncated(text, SUMMARY_MAX_CHARS)
+    })
 }
 
-fn extract_text_content(content: &Value) -> Option<String> {
+fn collect_text_parts<'a>(content: &'a Value, parts: &mut Vec<&'a str>) {
     match content {
-        Value::String(text) => first_line_truncated(text, SUMMARY_MAX_CHARS),
-        Value::Array(items) => items.iter().find_map(extract_text_content),
-        Value::Object(map) => match map.get("text") {
-            Some(Value::String(text)) => first_line_truncated(text, SUMMARY_MAX_CHARS),
-            _ => None,
-        },
-        _ => None,
+        Value::String(text) => parts.push(text),
+        Value::Array(items) => {
+            for item in items {
+                collect_text_parts(item, parts);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(Value::String(text)) = map.get("text") {
+                parts.push(text);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -170,7 +195,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "agf-pi-{name}-{}-{}.jsonl",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let mut file = fs::File::create(&path).unwrap();
         for line in lines {
@@ -204,19 +232,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_session_skips_commands_and_injected_context() {
+        let path = temp_session_file(
+            "noise",
+            &[
+                r#"{"type":"session","id":"noise","timestamp":"2026-05-01T00:00:00Z","cwd":"/tmp/project"}"#,
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"/model"}]}}"#,
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":"real ask"}]}}"#,
+                r#"{"type":"message","message":{"role":"user","content":"[Request interrupted by user]"}}"#,
+            ],
+        );
+        let session = parse_session(&path, Agent::Pi).unwrap().unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(session.summaries, ["real ask"]);
+    }
+
+    #[test]
     fn parse_session_stops_at_byte_budget() {
         // Header on line 1, then user messages whose raw bytes far exceed
         // MAX_PARSE_BYTES so the read loop has to break early.
         let big_text = "x".repeat(2000); // ~2 KiB per line
-        let user_line = format!(
-            r#"{{"type":"message","message":{{"role":"user","content":[{{"type":"text","text":"{big_text}"}}]}}}}"#
-        );
         let mut lines = vec![
             r#"{"type":"session","id":"big","timestamp":"2026-05-01T00:00:00Z","cwd":"/tmp/project"}"#
                 .to_string(),
         ];
-        for _ in 0..400 {
-            lines.push(user_line.clone()); // ~800 KiB total
+        // Distinct prompts: identical summaries are deduplicated.
+        for i in 0..400 {
+            lines.push(format!(
+                r#"{{"type":"message","message":{{"role":"user","content":[{{"type":"text","text":"{i} {big_text}"}}]}}}}"#
+            )); // ~800 KiB total
         }
         let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let path = temp_session_file("byte-budget", &line_refs);
@@ -245,7 +289,10 @@ mod tests {
     #[test]
     fn parse_session_skips_invalid_utf8_lines() {
         let pid = std::process::id();
-        let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let path = std::env::temp_dir().join(format!("agf-pi-badutf8-{pid}-{ts}.jsonl"));
         let _ = fs::remove_file(&path);
 
@@ -289,7 +336,10 @@ mod tests {
         let home = std::env::temp_dir().join(format!(
             "agf-pi-scan-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let session_dir = home.join(".pi/agent/sessions/--tmp-project--");
         fs::create_dir_all(&session_dir).unwrap();

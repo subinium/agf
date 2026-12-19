@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::time::parse_rfc3339_ms;
 
 use super::{collapse_whitespace, project_name_from_path, truncate};
 
@@ -147,9 +148,7 @@ fn parse_summary(path: &Path) -> Result<Option<Session>, AgfError> {
 
 fn parse_timestamp(value: Option<&Value>) -> Option<i64> {
     match value? {
-        Value::String(timestamp) => chrono::DateTime::parse_from_rfc3339(timestamp)
-            .ok()
-            .map(|timestamp| timestamp.timestamp_millis()),
+        Value::String(timestamp) => parse_rfc3339_ms(timestamp),
         Value::Number(timestamp) => timestamp.as_i64().map(epoch_millis),
         _ => None,
     }
@@ -201,9 +200,7 @@ mod tests {
         assert_eq!(session.worktree.as_deref(), Some("cache-wt"));
         assert_eq!(
             session.timestamp,
-            chrono::DateTime::parse_from_rfc3339("2026-08-03T04:05:06Z")
-                .unwrap()
-                .timestamp_millis()
+            parse_rfc3339_ms("2026-08-03T04:05:06Z").unwrap()
         );
         assert_eq!(
             session.recap.as_deref(),

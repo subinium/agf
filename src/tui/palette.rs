@@ -97,7 +97,8 @@ impl Palette {
         }
         let (r, g, b) = agent.color();
         let brand = Color::Rgb(r, g, b);
-        let readable = |color: Color| {
+        let chromatic = !is_gray_256(brand);
+        let usable = |color: Color| {
             [slt::ColorDepth::TrueColor, slt::ColorDepth::EightBit]
                 .into_iter()
                 .all(|depth| {
@@ -106,17 +107,23 @@ impl Palette {
                         && Color::contrast_ratio_f64(color, self.selection_bg.downsampled(depth))
                             >= 4.5
                 })
+                // A 256-color terminal must still tell agents apart by hue.
+                && (!chromatic || !is_gray_256(color))
         };
-        if readable(brand) {
+        if usable(brand) {
             return brand;
         }
 
         // A bounded blend preserves the hue while keeping either row readable.
+        // Dark, muted blends can land on the 256-color grey ramp; the nearest
+        // color-cube entry keeps their hue there.
         let target = Color::contrast_fg(self.background);
         for step in 1..=16 {
             let candidate = target.blend_f64(brand, f64::from(step) / 16.0);
-            if readable(candidate) {
-                return candidate;
+            for candidate in [candidate, snap_to_cube(candidate)] {
+                if usable(candidate) {
+                    return candidate;
+                }
             }
         }
         target
@@ -145,6 +152,33 @@ impl Palette {
         } else {
             self.muted
         }
+    }
+}
+
+/// Whether `color` is a grey on a 256-color terminal.
+fn is_gray_256(color: Color) -> bool {
+    match color.downsampled(slt::ColorDepth::EightBit) {
+        Color::Indexed(index @ 16..=231) => {
+            let cube = index - 16;
+            cube / 36 == cube / 6 % 6 && cube / 6 % 6 == cube % 6
+        }
+        Color::Indexed(_) => true,
+        Color::Rgb(r, g, b) => r == g && g == b,
+        _ => true,
+    }
+}
+
+/// The xterm 6x6x6 color-cube entry nearest to `color` on each channel. A
+/// cube color is exact on a 256-color terminal.
+fn snap_to_cube(color: Color) -> Color {
+    let level = |value: u8| match value {
+        0..=47 => 0,
+        48..=114 => 95,
+        _ => 55 + 40 * ((value - 35) / 40),
+    };
+    match color {
+        Color::Rgb(r, g, b) => Color::Rgb(level(r), level(g), level(b)),
+        other => other,
     }
 }
 
@@ -270,6 +304,24 @@ mod tests {
                 assert_eq!(color, palette.agent(agent));
             }
         }
+    }
+
+    #[test]
+    fn agent_colors_keep_a_hue_on_256_color_terminals() {
+        let mut failures = Vec::new();
+        for palette in [Palette::dark(), Palette::light()] {
+            for &agent in Agent::all() {
+                let (r, g, b) = agent.color();
+                let color = palette.agent(agent);
+                if !is_gray_256(Color::Rgb(r, g, b)) && is_gray_256(color) {
+                    failures.push(format!(
+                        "{agent}: {color:?} -> {:?}",
+                        color.downsampled(slt::ColorDepth::EightBit)
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

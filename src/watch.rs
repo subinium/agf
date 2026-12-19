@@ -180,32 +180,8 @@ pub fn run_watch(interval_secs: u64, include_non_interactive: bool) -> anyhow::R
                 });
             }
 
-            // Input
-            if ui.key_code(slt::KeyCode::Esc) || ui.key('q') {
+            if watch_input(ui, &mut state) {
                 ui.quit();
-            }
-            if (ui.key_code(slt::KeyCode::Up) || ui.key_mod('k', slt::KeyModifiers::CONTROL))
-                && state.selected > 0
-            {
-                state.selected -= 1;
-            }
-            if (ui.key_code(slt::KeyCode::Down) || ui.key_mod('j', slt::KeyModifiers::CONTROL))
-                && state.selected + 1 < state.sessions.len()
-            {
-                state.selected += 1;
-            }
-
-            // Scroll
-            let viewport = watch_viewport(ui.height()).max(1) as usize;
-            let margin = 3usize.min(viewport.saturating_sub(1));
-            if state.selected < state.scroll_offset {
-                state.scroll_offset = state.selected;
-            } else if state.selected >= state.scroll_offset + viewport.saturating_sub(margin) {
-                state.scroll_offset = (state.selected + margin + 1).saturating_sub(viewport);
-            }
-            let max_offset = state.sessions.len().saturating_sub(viewport);
-            if state.scroll_offset > max_offset {
-                state.scroll_offset = max_offset;
             }
 
             // Render
@@ -226,6 +202,31 @@ fn watch_theme(appearance: crate::settings::Appearance, colorfgbg: Option<&str>)
         crate::settings::Appearance::Dark => slt::Theme::dark(),
         crate::settings::Appearance::Light => slt::Theme::light(),
     }
+}
+
+/// Keys and wheel for the watch list (the session browser's list keys), then
+/// keep the selection inside the scrolled viewport. Returns whether to quit.
+fn watch_input(ui: &mut slt::Context, state: &mut WatchState) -> bool {
+    let quit = crate::tui::take_code(ui, slt::KeyCode::Esc) + crate::tui::take_char(ui, 'q') > 0;
+    let viewport = watch_viewport(ui.height()).max(1) as usize;
+    let motion = crate::tui::Motion::read(ui, true).with_wheel(ui);
+    state.selected = motion.clamp(
+        state.selected,
+        state.sessions.len(),
+        viewport.saturating_sub(1),
+    );
+
+    let margin = 3usize.min(viewport.saturating_sub(1));
+    if state.selected < state.scroll_offset {
+        state.scroll_offset = state.selected;
+    } else if state.selected >= state.scroll_offset + viewport.saturating_sub(margin) {
+        state.scroll_offset = (state.selected + margin + 1).saturating_sub(viewport);
+    }
+    let max_offset = state.sessions.len().saturating_sub(viewport);
+    if state.scroll_offset > max_offset {
+        state.scroll_offset = max_offset;
+    }
+    quit
 }
 
 fn watch_viewport(height: u32) -> u32 {
@@ -250,7 +251,7 @@ fn render_watch(ui: &mut slt::Context, state: &WatchState, elapsed: u64) {
                 render_watch_header(ui, state.running_agents.label(), elapsed, palette);
             }
             if height >= 4 {
-                let _ = ui.separator_colored(palette.border);
+                let _ = ui.separator().color(palette.border);
             }
             if viewport > 0 {
                 let _ = ui.container().h(viewport).min_h(viewport).col(|ui| {
@@ -280,9 +281,17 @@ fn render_watch(ui: &mut slt::Context, state: &WatchState, elapsed: u64) {
                 });
             }
             if height >= 4 {
-                let _ = ui.separator_colored(palette.border);
+                let _ = ui.separator().color(palette.border);
             }
-            crate::tui::render_footer(ui, &[("Up/Down", "Move"), ("q", "Quit"), ("Esc", "Quit")]);
+            crate::tui::render_footer(
+                ui,
+                &[
+                    ("Up/Down", "Move"),
+                    ("q", "Quit"),
+                    ("Esc", "Quit"),
+                    ("PgUp/PgDn", "Page"),
+                ],
+            );
         });
 }
 
@@ -506,6 +515,60 @@ mod tests {
             selected: 0,
             scroll_offset: 0,
         }
+    }
+
+    #[test]
+    fn watch_list_keys_page_jump_and_quit() {
+        use slt::{EventBuilder, KeyCode, KeyModifiers};
+        let mut state = render_state();
+        state.sessions = (0..40)
+            .map(|i| session(Agent::Codex, &format!("s{i}"), i))
+            .collect();
+        let mut backend = slt::TestBackend::new(60, 14);
+        let page = watch_viewport(14) as usize - 1;
+        let mut press = |state: &mut WatchState, events: EventBuilder| {
+            let mut quit = false;
+            backend.run_with_events(events.build(), |ui| quit = watch_input(ui, state));
+            quit
+        };
+        for (events, expected) in [
+            (EventBuilder::new().key_code(KeyCode::PageDown), page),
+            (EventBuilder::new().key_code(KeyCode::PageDown), 2 * page),
+            (EventBuilder::new().key_code(KeyCode::PageUp), page),
+            (EventBuilder::new().key_code(KeyCode::End), 39),
+            (EventBuilder::new().key_code(KeyCode::Down), 39),
+            (EventBuilder::new().key_code(KeyCode::Home), 0),
+            (EventBuilder::new().key_code(KeyCode::Up), 0),
+            (
+                EventBuilder::new().key_with(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                1,
+            ),
+            (
+                EventBuilder::new().key_with(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                2,
+            ),
+            (
+                EventBuilder::new().key_with(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                1,
+            ),
+            (
+                EventBuilder::new().key_with(KeyCode::End, KeyModifiers::CONTROL),
+                39,
+            ),
+            (EventBuilder::new().scroll_up(0, 0), 38),
+        ] {
+            assert!(!press(&mut state, events));
+            assert_eq!(state.selected, expected);
+            let viewport = watch_viewport(14) as usize;
+            assert!(
+                (state.scroll_offset..state.scroll_offset + viewport).contains(&state.selected)
+            );
+        }
+        assert!(press(&mut state, EventBuilder::new().key('q')));
+        assert!(press(
+            &mut state,
+            EventBuilder::new().key_code(KeyCode::Esc)
+        ));
     }
 
     #[test]

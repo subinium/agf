@@ -3,6 +3,7 @@ use rusqlite::Connection;
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
 
+use super::prompt::{self, Prompt};
 use super::{char_prefix, collapse_whitespace};
 
 const MAX_TITLE_CHARS: i64 = 200;
@@ -170,12 +171,28 @@ fn scan_connection(conn: &Connection) -> Result<Vec<Session>, AgfError> {
             && let Some(ref blob) = user_msgs
         {
             let mut seen: std::collections::HashSet<String> = summaries.iter().cloned().collect();
+            let mut command = None;
             for raw in blob.split("|||") {
-                if let Some(preview) = message_preview(raw)
+                // Slash commands and injected context are not prompts; a
+                // command only labels a session with nothing else.
+                let preview = match prompt::classify(raw) {
+                    Some(Prompt::Real(text)) => message_preview(&text),
+                    Some(Prompt::Command(text)) => {
+                        command.get_or_insert(text);
+                        continue;
+                    }
+                    None => continue,
+                };
+                if let Some(preview) = preview
                     && seen.insert(preview.clone())
                 {
                     summaries.push(preview);
                 }
+            }
+            if summaries.is_empty()
+                && let Some(preview) = command.as_deref().and_then(message_preview)
+            {
+                summaries.push(preview);
             }
         }
 
@@ -330,6 +347,32 @@ mod tests {
             assert!(session.project_path.is_empty());
             assert!(sessions[1].summaries[0].starts_with("api session (model)"));
         }
+    }
+
+    #[test]
+    fn user_previews_skip_commands_and_injected_context() {
+        let conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO sessions VALUES ('20260905_010203_aaaaaa', NULL, 'cli', NULL, 3, 100, NULL);
+             INSERT INTO sessions VALUES ('20260905_010203_bbbbbb', NULL, 'cli', NULL, 1, 90, NULL);
+             INSERT INTO messages VALUES ('20260905_010203_aaaaaa', 'user', '/model', 1);
+             INSERT INTO messages VALUES ('20260905_010203_aaaaaa', 'user',
+                '<system-reminder>ctx</system-reminder>', 2);
+             INSERT INTO messages VALUES ('20260905_010203_aaaaaa', 'user', 'real ask', 3);
+             INSERT INTO messages VALUES ('20260905_010203_bbbbbb', 'user', '/clear', 1);",
+        )
+        .unwrap();
+        let sessions = scan_connection(&conn).unwrap();
+        let summaries = |id: &str| {
+            sessions
+                .iter()
+                .find(|session| session.session_id == id)
+                .unwrap()
+                .summaries
+                .clone()
+        };
+        assert_eq!(summaries("20260905_010203_aaaaaa"), ["real ask"]);
+        assert_eq!(summaries("20260905_010203_bbbbbb"), ["/clear"]);
     }
 
     #[test]

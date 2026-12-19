@@ -213,6 +213,329 @@ pub fn opencode_data_dir() -> Result<PathBuf, AgfError> {
     Ok(home_dir()?.join(".local/share/opencode"))
 }
 
+fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+/// Goose `Paths::data_dir()`: an absolute `GOOSE_PATH_ROOT` wins; otherwise
+/// the `etcetera` app strategy, which is XDG on macOS too (not ~/Library),
+/// and `%APPDATA%\Block\goose\data` on Windows.
+pub fn goose_data_dir() -> Result<PathBuf, AgfError> {
+    Ok(goose_data_dir_from(
+        env_os("GOOSE_PATH_ROOT"),
+        env_os("XDG_DATA_HOME"),
+        env_os("APPDATA"),
+        &home_dir()?,
+        cfg!(windows),
+    ))
+}
+
+fn goose_data_dir_from(
+    path_root: Option<std::ffi::OsString>,
+    xdg_data_home: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+    home: &std::path::Path,
+    windows: bool,
+) -> PathBuf {
+    // Goose ignores relative roots, so they need no cwd resolution.
+    if let Some(root) = path_root
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return root.join("data");
+    }
+    if windows {
+        return appdata
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Block")
+            .join("goose")
+            .join("data");
+    }
+    xdg_data_home
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("goose")
+}
+
+pub fn goose_sessions_db() -> Result<PathBuf, AgfError> {
+    Ok(goose_data_dir()?.join("sessions").join("sessions.db"))
+}
+
+/// GitHub Copilot CLI home: `COPILOT_HOME`, else `~/.copilot` (XDG
+/// variables no longer apply).
+pub fn copilot_dir() -> Result<PathBuf, AgfError> {
+    if let Some(path) = env_os("COPILOT_HOME") {
+        return resolve_configured_path(PathBuf::from(path));
+    }
+    Ok(home_dir()?.join(".copilot"))
+}
+
+/// Every Copilot file the scanner reads: the SQLite index plus each session
+/// folder's `events.jsonl` / `workspace.yaml`. Not the whole tree, whose
+/// checkpoints and file snapshots the scanner never reads.
+fn copilot_sources() -> Vec<PathBuf> {
+    let Ok(home) = copilot_dir() else {
+        return Vec::new();
+    };
+    let state = home.join("session-state");
+    let mut sources = sqlite_sources(home.join("session-store.db"));
+    sources.push(state.join(".agf-session-root"));
+    let Ok(entries) = std::fs::read_dir(&state) else {
+        return sources;
+    };
+    for entry in entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+    {
+        sources.push(entry.path().join("events.jsonl"));
+        sources.push(entry.path().join("workspace.yaml"));
+    }
+    sources
+}
+
+/// Augment Auggie agent dir: `AUGGIE_CODING_AGENT_DIR`, then
+/// `AUGMENT_CACHE_DIR`, then `~/.augment`.
+pub fn auggie_agent_dir() -> Result<PathBuf, AgfError> {
+    for key in ["AUGGIE_CODING_AGENT_DIR", "AUGMENT_CACHE_DIR"] {
+        if let Some(path) = env_os(key) {
+            return resolve_configured_path(PathBuf::from(path));
+        }
+    }
+    Ok(home_dir()?.join(".augment"))
+}
+
+pub fn auggie_sessions_dir() -> Result<PathBuf, AgfError> {
+    Ok(auggie_agent_dir()?.join("sessions-v2"))
+}
+
+/// Kilo Code data dir: `xdg-basedir` uses any non-empty `XDG_DATA_HOME`
+/// (relative values resolve from the process cwd), on every OS.
+pub fn kilo_data_dir() -> Result<PathBuf, AgfError> {
+    if let Some(path) = env_os("XDG_DATA_HOME") {
+        return Ok(absolute_env_path(PathBuf::from(path), &std::env::current_dir()?).join("kilo"));
+    }
+    Ok(home_dir()?.join(".local/share/kilo"))
+}
+
+/// `kilo.db` unless `KILO_DB` names another file (absolute, or relative to
+/// the data dir). `None` for `:memory:`, which never persists. Dev-channel
+/// `kilo-<channel>.db` files are not scanned: the channel is not on disk.
+pub fn kilo_db_path() -> Result<Option<PathBuf>, AgfError> {
+    let data = kilo_data_dir()?;
+    Ok(kilo_db_path_from(env_os("KILO_DB"), &data))
+}
+
+fn kilo_db_path_from(
+    configured: Option<std::ffi::OsString>,
+    data: &std::path::Path,
+) -> Option<PathBuf> {
+    match configured {
+        Some(value) if value == ":memory:" => None,
+        Some(value) => Some(data.join(value)),
+        None => Some(data.join("kilo.db")),
+    }
+}
+
+/// Cline path variables are trimmed and, like Node's `path.join`, used
+/// relative to the process cwd when not absolute (no `~` expansion).
+fn cline_env(name: &str) -> Result<Option<PathBuf>, AgfError> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let text = value.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(absolute_env_path(
+        PathBuf::from(trimmed),
+        &std::env::current_dir()?,
+    )))
+}
+
+/// Cline's home: HOME, then USERPROFILE, then HOMEDRIVE+HOMEPATH.
+fn cline_home() -> Result<PathBuf, AgfError> {
+    for name in ["HOME", "USERPROFILE"] {
+        if let Some(value) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+            return Ok(PathBuf::from(value.trim()));
+        }
+    }
+    if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH"))
+        && !drive.trim().is_empty()
+        && !path.trim().is_empty()
+    {
+        return Ok(PathBuf::from(format!("{}{}", drive.trim(), path.trim())));
+    }
+    home_dir()
+}
+
+/// `CLINE_DIR` (same as `--config`), default `~/.cline`.
+pub fn cline_dir() -> Result<PathBuf, AgfError> {
+    match cline_env("CLINE_DIR")? {
+        Some(path) => Ok(path),
+        None => Ok(cline_home()?.join(".cline")),
+    }
+}
+
+/// Directory of `sessions.db`: `CLINE_DB_DATA_DIR`, else
+/// `CLINE_DATA_DIR/db`, else `<cline dir>/data/db`.
+pub fn cline_db_dir() -> Result<PathBuf, AgfError> {
+    if let Some(path) = cline_env("CLINE_DB_DATA_DIR")? {
+        return Ok(path);
+    }
+    if let Some(path) = cline_env("CLINE_DATA_DIR")? {
+        return Ok(path.join("db"));
+    }
+    Ok(cline_dir()?.join("data").join("db"))
+}
+
+const CLINE_PATH_VARIABLES: [&str; 4] = [
+    "CLINE_DIR",
+    "CLINE_DATA_DIR",
+    "CLINE_DB_DATA_DIR",
+    "CLINE_SESSION_DATA_DIR",
+];
+
+/// Crush global data dir (holds `projects.json`): `CRUSH_GLOBAL_DATA`,
+/// else `$XDG_DATA_HOME/crush`, else `%LOCALAPPDATA%\crush` on Windows or
+/// `~/.local/share/crush`. Relative values resolve from the cwd, like Go.
+pub fn crush_global_data_dir() -> Result<PathBuf, AgfError> {
+    let cwd = || std::env::current_dir();
+    if let Some(path) = env_os("CRUSH_GLOBAL_DATA") {
+        return Ok(absolute_env_path(PathBuf::from(path), &cwd()?));
+    }
+    if let Some(path) = env_os("XDG_DATA_HOME") {
+        return Ok(absolute_env_path(PathBuf::from(path), &cwd()?).join("crush"));
+    }
+    if cfg!(windows) {
+        let local = match env_os("LOCALAPPDATA") {
+            Some(path) => PathBuf::from(path),
+            None => env_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or(home_dir()?)
+                .join("AppData")
+                .join("Local"),
+        };
+        return Ok(local.join("crush"));
+    }
+    Ok(home_dir()?.join(".local/share/crush"))
+}
+
+pub fn crush_projects_file() -> Result<PathBuf, AgfError> {
+    Ok(crush_global_data_dir()?.join("projects.json"))
+}
+
+/// `projects.json` plus every project database (and WAL) it lists.
+fn crush_sources() -> Vec<PathBuf> {
+    let Ok(index) = crush_projects_file() else {
+        return Vec::new();
+    };
+    let mut sources = vec![index.clone()];
+    if let Ok(Some(projects)) = crate::scanner::crush::projects(&index) {
+        for (data_dir, _) in projects {
+            sources.extend(sqlite_sources(data_dir.join("crush.db")));
+        }
+    }
+    sources
+}
+
+/// Mistral Vibe home: `VIBE_HOME` (`~`-expanded, cwd-resolved), default
+/// `~/.vibe` on every OS.
+pub fn vibe_home() -> Result<PathBuf, AgfError> {
+    if let Some(path) = env_os("VIBE_HOME") {
+        return resolve_configured_path(PathBuf::from(path));
+    }
+    Ok(home_dir()?.join(".vibe"))
+}
+
+/// Vibe session log root: `VIBE_SESSION_LOGGING__SAVE_DIR`, then
+/// `[session_logging] save_dir` in `$VIBE_HOME/config.toml`, then
+/// `$VIBE_HOME/logs/session`.
+pub fn vibe_session_dir() -> Result<PathBuf, AgfError> {
+    vibe_session_dir_from(
+        env_os("VIBE_SESSION_LOGGING__SAVE_DIR").map(PathBuf::from),
+        &vibe_home()?,
+        &std::env::current_dir()?,
+    )
+}
+
+fn vibe_session_dir_from(
+    env: Option<PathBuf>,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<PathBuf, AgfError> {
+    use std::io::Read;
+    if let Some(path) = env {
+        return resolve_configured_path_from(path, cwd);
+    }
+    let path = home.join("config.toml");
+    let configured = match std::fs::File::open(&path) {
+        Ok(file) => {
+            let mut content = String::new();
+            file.take(1024 * 1024 + 1).read_to_string(&mut content)?;
+            if content.len() > 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Vibe config.toml exceeds 1 MiB",
+                )
+                .into());
+            }
+            let table = toml::from_str::<toml::Table>(&content).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: invalid TOML", path.display()),
+                )
+            })?;
+            table
+                .get("session_logging")
+                .and_then(|section| section.get("save_dir"))
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    match configured {
+        Some(path) => resolve_configured_path_from(path, cwd),
+        None => Ok(home.join("logs").join("session")),
+    }
+}
+
+/// Vibe's config plus each unified session's `meta.json`.
+fn vibe_sources() -> Vec<PathBuf> {
+    let mut sources = Vec::new();
+    if let Ok(home) = vibe_home() {
+        sources.push(home.join("config.toml"));
+    }
+    let Ok(unified) = vibe_session_dir().map(|dir| dir.join("unified")) else {
+        return sources;
+    };
+    sources.push(unified.join(".agf-session-root"));
+    if let Ok(entries) = std::fs::read_dir(&unified) {
+        sources.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path().join("meta.json")),
+        );
+    }
+    sources
+}
+
+/// Factory Droid: `$FACTORY_HOME_OVERRIDE/.factory`, else `~/.factory`.
+pub fn droid_sessions_dir() -> Result<PathBuf, AgfError> {
+    let base = match env_os("FACTORY_HOME_OVERRIDE") {
+        Some(path) => resolve_configured_path(PathBuf::from(path))?,
+        None => home_dir()?,
+    };
+    Ok(base.join(".factory").join("sessions"))
+}
+
 /// Muse uses the XDG layout even on macOS, not Library/Application Support.
 pub fn muse_data_dir() -> Result<PathBuf, AgfError> {
     if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
@@ -611,6 +934,20 @@ pub fn data_sources(agent: Agent) -> Vec<PathBuf> {
             }
             sources
         }
+        Agent::Goose => goose_sessions_db().map(sqlite_sources).unwrap_or_default(),
+        Agent::Copilot => copilot_sources(),
+        Agent::Auggie => auggie_sessions_dir().map(|d| vec![d]).unwrap_or_default(),
+        Agent::Crush => crush_sources(),
+        Agent::Vibe => vibe_sources(),
+        Agent::Droid => droid_sessions_dir().map(|d| vec![d]).unwrap_or_default(),
+        Agent::Cline => cline_db_dir()
+            .map(|dir| sqlite_sources(dir.join("sessions.db")))
+            .unwrap_or_default(),
+        Agent::Kilo => kilo_db_path()
+            .ok()
+            .flatten()
+            .map(sqlite_sources)
+            .unwrap_or_default(),
     }
 }
 
@@ -677,17 +1014,14 @@ fn is_executable_path(path: &std::path::Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
@@ -801,6 +1135,45 @@ pub fn resume_environment(agent: Agent) -> Result<BTreeMap<String, String>, Stri
             "XDG_DATA_HOME",
             opencode_data_dir().map(|path| path.parent().expect("opencode suffix").to_path_buf()),
         )?,
+        Agent::Droid if configured("FACTORY_HOME_OVERRIDE") => insert(
+            "FACTORY_HOME_OVERRIDE",
+            droid_sessions_dir().map(|path| {
+                path.parent()
+                    .and_then(std::path::Path::parent)
+                    .expect(".factory/sessions suffix")
+                    .to_path_buf()
+            }),
+        )?,
+        Agent::Vibe => {
+            if configured("VIBE_HOME") {
+                insert("VIBE_HOME", vibe_home())?;
+            }
+            if configured("VIBE_SESSION_LOGGING__SAVE_DIR") {
+                insert("VIBE_SESSION_LOGGING__SAVE_DIR", vibe_session_dir())?;
+            }
+        }
+        Agent::Crush => {
+            if configured("CRUSH_GLOBAL_DATA") {
+                insert("CRUSH_GLOBAL_DATA", crush_global_data_dir())?;
+            } else if configured("XDG_DATA_HOME") {
+                insert(
+                    "XDG_DATA_HOME",
+                    crush_global_data_dir()
+                        .map(|path| path.parent().expect("crush suffix").to_path_buf()),
+                )?;
+            }
+        }
+        Agent::Cline => {
+            for name in CLINE_PATH_VARIABLES {
+                if let Some(path) = cline_env(name).map_err(|error| error.to_string())? {
+                    insert(name, Ok(path))?;
+                }
+            }
+        }
+        Agent::Kilo if configured("XDG_DATA_HOME") => insert(
+            "XDG_DATA_HOME",
+            kilo_data_dir().map(|path| path.parent().expect("kilo suffix").to_path_buf()),
+        )?,
         Agent::Muse if configured("XDG_DATA_HOME") => insert(
             "XDG_DATA_HOME",
             muse_data_dir().map(|path| path.parent().expect("muse suffix").to_path_buf()),
@@ -835,6 +1208,16 @@ pub fn resume_environment(agent: Agent) -> Result<BTreeMap<String, String>, Stri
             gemini_dir().map(|path| path.parent().expect(".gemini suffix").to_path_buf()),
         )?,
         Agent::Hermes if configured("HERMES_HOME") => insert("HERMES_HOME", hermes_dir())?,
+        Agent::Copilot if configured("COPILOT_HOME") => insert("COPILOT_HOME", copilot_dir())?,
+        Agent::Auggie => {
+            // The first configured key wins, exactly as in auggie_agent_dir.
+            if let Some(key) = ["AUGGIE_CODING_AGENT_DIR", "AUGMENT_CACHE_DIR"]
+                .into_iter()
+                .find(|key| configured(key))
+            {
+                insert(key, auggie_agent_dir())?;
+            }
+        }
         Agent::PrimeAgent => {
             if configured("PRIME_AGENT_CODING_AGENT_DIR") {
                 insert("PRIME_AGENT_CODING_AGENT_DIR", prime_agent_dir())?;
@@ -1263,6 +1646,191 @@ mod tests {
                 .env("HERMES_HOME", " hermes custom ")
                 .env("GEMINI_CLI_HOME", "gemini home"),
         );
+    }
+
+    #[test]
+    fn compat_harness_overrides_select_roots_and_sources() {
+        let fixture = CompatFixture::new();
+        let root = &fixture.0;
+        for dir in [
+            "cwd/copilot home/session-state/sid-1",
+            "goose root",
+            "cwd/augment cache",
+            "cwd/cline data/db",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        run_child(
+            fixture
+                .child("harness-roots")
+                .env("GOOSE_PATH_ROOT", root.join("goose root"))
+                .env("COPILOT_HOME", "copilot home")
+                .env("AUGMENT_CACHE_DIR", "augment cache")
+                .env("XDG_DATA_HOME", "xdg data")
+                .env("KILO_DB", "custom kilo.db")
+                .env("CLINE_DATA_DIR", " cline data ")
+                .env("CLINE_SESSION_DATA_DIR", "cline sessions")
+                .env("CRUSH_GLOBAL_DATA", "crush global")
+                .env("VIBE_HOME", "vibe home")
+                .env("FACTORY_HOME_OVERRIDE", "factory home"),
+        );
+        // Defaults: nothing configured resolves under HOME.
+        run_child(&mut fixture.child("harness-roots"));
+    }
+
+    fn assert_compat_harness_roots(root: &std::path::Path) {
+        let configured = std::env::var_os("COPILOT_HOME").is_some();
+        let home = root.join("home");
+        // Windows resolves the profile folder without reading HOME or
+        // USERPROFILE, so point the resolver at the fixture home directly.
+        set_home_dir_for_test(home.clone()).unwrap();
+        if configured {
+            assert_eq!(goose_data_dir().unwrap(), root.join("goose root/data"));
+            assert_eq!(
+                data_sources(Agent::Goose),
+                [
+                    root.join("goose root/data/sessions/sessions.db"),
+                    root.join("goose root/data/sessions/sessions.db-wal")
+                ]
+            );
+            let copilot = root.join("cwd/copilot home");
+            assert_same_existing_path(copilot_dir().unwrap(), &copilot);
+            let sources = data_sources(Agent::Copilot);
+            for expected in [
+                "session-store.db",
+                "session-store.db-wal",
+                "session-state/sid-1/events.jsonl",
+                "session-state/sid-1/workspace.yaml",
+            ] {
+                assert!(
+                    sources
+                        .iter()
+                        .any(|path| path.ends_with(expected)
+                            && path.starts_with(copilot_dir().unwrap())),
+                    "{expected} missing from {sources:?}"
+                );
+            }
+            let env = resume_environment(Agent::Copilot).unwrap();
+            assert_same_existing_path(&env["COPILOT_HOME"], &copilot);
+            assert!(resume_environment(Agent::Goose).unwrap().is_empty());
+            let augment = root.join("cwd/augment cache");
+            assert_same_existing_path(auggie_agent_dir().unwrap(), &augment);
+            assert_eq!(
+                data_sources(Agent::Auggie),
+                [auggie_agent_dir().unwrap().join("sessions-v2")]
+            );
+            let env = resume_environment(Agent::Auggie).unwrap();
+            assert_eq!(env.keys().collect::<Vec<_>>(), ["AUGMENT_CACHE_DIR"]);
+            assert_same_existing_path(&env["AUGMENT_CACHE_DIR"], &augment);
+            std::fs::create_dir_all(root.join("cwd/xdg data/kilo")).unwrap();
+            let kilo = kilo_db_path().unwrap().unwrap();
+            assert_eq!(kilo.file_name().unwrap(), "custom kilo.db");
+            assert_same_existing_path(kilo.parent().unwrap(), root.join("cwd/xdg data/kilo"));
+            assert_eq!(data_sources(Agent::Kilo).len(), 2);
+            assert!(data_sources(Agent::Kilo)[1].ends_with("custom kilo.db-wal"));
+            assert_same_existing_path(
+                &resume_environment(Agent::Kilo).unwrap()["XDG_DATA_HOME"],
+                root.join("cwd/xdg data"),
+            );
+            let cline_db = cline_db_dir().unwrap();
+            assert_same_existing_path(&cline_db, root.join("cwd/cline data/db"));
+            assert_eq!(
+                data_sources(Agent::Cline),
+                [
+                    cline_db.join("sessions.db"),
+                    cline_db.join("sessions.db-wal")
+                ]
+            );
+            let env = resume_environment(Agent::Cline).unwrap();
+            assert_eq!(
+                env.keys().collect::<Vec<_>>(),
+                ["CLINE_DATA_DIR", "CLINE_SESSION_DATA_DIR"]
+            );
+            assert_same_existing_path(&env["CLINE_DATA_DIR"], root.join("cwd/cline data"));
+            let crush = root.join("cwd/crush global");
+            std::fs::create_dir_all(&crush).unwrap();
+            let project = root.join("cwd/crush project");
+            std::fs::write(
+                crush.join("projects.json"),
+                serde_json::json!({"projects": [
+                    {"path": project, "data_dir": project.join(".crush")},
+                    {"path": project.join("sub"), "data_dir": project.join(".crush")}
+                ]})
+                .to_string(),
+            )
+            .unwrap();
+            let sources = data_sources(Agent::Crush);
+            assert_eq!(sources.len(), 3, "{sources:?}");
+            assert!(sources[0].ends_with("crush global/projects.json"));
+            assert_eq!(
+                sources[1..],
+                [
+                    project.join(".crush/crush.db"),
+                    project.join(".crush/crush.db-wal")
+                ]
+            );
+            assert_same_existing_path(
+                &resume_environment(Agent::Crush).unwrap()["CRUSH_GLOBAL_DATA"],
+                &crush,
+            );
+            let vibe = root.join("cwd/vibe home");
+            std::fs::create_dir_all(vibe.join("logs/session/unified/s-1")).unwrap();
+            let sources = data_sources(Agent::Vibe);
+            assert!(sources[0].ends_with("vibe home/config.toml"));
+            assert!(
+                sources
+                    .iter()
+                    .any(|path| path.ends_with("unified/s-1/meta.json"))
+            );
+            assert_same_existing_path(
+                &resume_environment(Agent::Vibe).unwrap()["VIBE_HOME"],
+                &vibe,
+            );
+            let factory = root.join("cwd/factory home");
+            std::fs::create_dir_all(factory.join(".factory/sessions")).unwrap();
+            let sources = data_sources(Agent::Droid);
+            assert_eq!(sources.len(), 1);
+            assert_same_existing_path(&sources[0], factory.join(".factory/sessions"));
+            assert_same_existing_path(
+                &resume_environment(Agent::Droid).unwrap()["FACTORY_HOME_OVERRIDE"],
+                &factory,
+            );
+        } else {
+            #[cfg(not(windows))]
+            assert_eq!(goose_data_dir().unwrap(), home.join(".local/share/goose"));
+            assert_eq!(copilot_dir().unwrap(), home.join(".copilot"));
+            assert!(resume_environment(Agent::Copilot).unwrap().is_empty());
+            assert_eq!(
+                auggie_sessions_dir().unwrap(),
+                home.join(".augment/sessions-v2")
+            );
+            assert!(resume_environment(Agent::Auggie).unwrap().is_empty());
+            assert_eq!(
+                data_sources(Agent::Kilo),
+                [
+                    home.join(".local/share/kilo/kilo.db"),
+                    home.join(".local/share/kilo/kilo.db-wal")
+                ]
+            );
+            assert_eq!(cline_db_dir().unwrap(), home.join(".cline/data/db"));
+            #[cfg(not(windows))]
+            assert_eq!(
+                data_sources(Agent::Crush),
+                [home.join(".local/share/crush/projects.json")]
+            );
+            assert!(resume_environment(Agent::Crush).unwrap().is_empty());
+            assert_eq!(vibe_session_dir().unwrap(), home.join(".vibe/logs/session"));
+            assert_eq!(data_sources(Agent::Droid), [home.join(".factory/sessions")]);
+            assert!(resume_environment(Agent::Droid).unwrap().is_empty());
+            assert_eq!(
+                data_sources(Agent::Vibe),
+                [
+                    home.join(".vibe/config.toml"),
+                    home.join(".vibe/logs/session/unified/.agf-session-root")
+                ]
+            );
+            assert!(resume_environment(Agent::Cline).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -1773,6 +2341,7 @@ mod tests {
             "relative-executable" => assert_compat_relative_executable(&root),
             "scan-delete" => assert_compat_scan_delete(&root),
             "rebase" => assert_compat_rebase(&root),
+            "harness-roots" => assert_compat_harness_roots(&root),
             "roots" => {
                 assert_same_existing_path(codex_dir().unwrap(), root.join("codex"));
                 assert_same_existing_path(codex_sqlite_dir().unwrap(), root.join("sqlite"));
@@ -1844,6 +2413,99 @@ mod tests {
             }
             _ => panic!("unexpected fixture case"),
         }
+    }
+
+    #[test]
+    fn vibe_save_dir_prefers_env_then_config_then_default() {
+        let dir = std::env::temp_dir().join(format!("agf-vibe-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("vibe home");
+        let cwd = dir.join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(
+            vibe_session_dir_from(None, &home, &cwd).unwrap(),
+            home.join("logs/session")
+        );
+        std::fs::write(
+            home.join("config.toml"),
+            "[session_logging]\nsave_dir = \"relative logs\"\nenabled = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            vibe_session_dir_from(None, &home, &cwd).unwrap(),
+            cwd.join("relative logs")
+        );
+        assert_eq!(
+            vibe_session_dir_from(Some(PathBuf::from("env logs")), &home, &cwd).unwrap(),
+            cwd.join("env logs")
+        );
+        std::fs::write(home.join("config.toml"), "[session_logging\n").unwrap();
+        assert!(vibe_session_dir_from(None, &home, &cwd).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn kilo_db_override_is_absolute_or_data_relative() {
+        use std::ffi::OsString;
+        let data = std::path::Path::new("/data/kilo");
+        assert_eq!(kilo_db_path_from(None, data), Some(data.join("kilo.db")));
+        assert_eq!(
+            kilo_db_path_from(Some(OsString::from("custom.db")), data),
+            Some(data.join("custom.db"))
+        );
+        let absolute = std::env::temp_dir().join("elsewhere.db");
+        assert_eq!(
+            kilo_db_path_from(Some(absolute.clone().into_os_string()), data),
+            Some(absolute)
+        );
+        assert_eq!(
+            kilo_db_path_from(Some(OsString::from(":memory:")), data),
+            None
+        );
+    }
+
+    #[test]
+    fn goose_data_dir_honors_absolute_overrides_only() {
+        use std::ffi::OsString;
+        // Absolute on the host running the test: `/xdg` is not absolute on
+        // Windows, which has no drive letter in it.
+        let absolute = |name: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!("C:\\{name}"))
+            } else {
+                PathBuf::from(format!("/{name}"))
+            }
+        };
+        let home_dir = absolute("home").join("me");
+        let home = home_dir.as_path();
+        let os = |path: PathBuf| Some(OsString::from(path));
+        let text = |text: &str| Some(OsString::from(text));
+        assert_eq!(
+            goose_data_dir_from(None, None, None, home, false),
+            home.join(".local/share/goose")
+        );
+        assert_eq!(
+            goose_data_dir_from(None, os(absolute("xdg")), None, home, false),
+            absolute("xdg").join("goose")
+        );
+        // Relative XDG / GOOSE_PATH_ROOT values are ignored by Goose itself.
+        assert_eq!(
+            goose_data_dir_from(text("rel"), text("rel-xdg"), None, home, false),
+            home.join(".local/share/goose")
+        );
+        assert_eq!(
+            goose_data_dir_from(os(absolute("root")), os(absolute("xdg")), None, home, false),
+            absolute("root").join("data")
+        );
+        let windows = goose_data_dir_from(None, os(absolute("xdg")), None, home, true);
+        assert_eq!(
+            windows,
+            home.join("AppData")
+                .join("Roaming")
+                .join("Block")
+                .join("goose")
+                .join("data")
+        );
     }
 
     #[test]
