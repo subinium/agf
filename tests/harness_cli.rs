@@ -283,9 +283,14 @@ fn copilot_sessions_combine_the_index_with_session_folders() {
 fn auggie_sessions_reuse_the_pi_format_with_titles() {
     let fixture = Fixture::new("auggie");
     let project = fixture.project("auggie-project");
+    // Auggie encodes the process cwd, which is never a `\\?\` verbatim path
+    // on Windows; the fixture's canonical path is one, and `?` cannot be in a
+    // Windows file name.
     let encoded = format!(
         "--{}--",
         project
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&project)
             .trim_start_matches(['/', '\\'])
             .replace(['/', '\\', ':'], "-")
     );
