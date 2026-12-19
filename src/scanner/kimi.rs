@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::time::parse_rfc3339_ms;
 
+use super::prompt::{self, Prompt};
 use super::{collapse_whitespace, for_each_bounded_line, project_name_from_path, truncate};
 
 const MAX_STATE_BYTES: u64 = 2 * 1024 * 1024;
@@ -144,15 +146,25 @@ fn parse_state(
 
     let mut summaries = Vec::new();
     for pointer in ["/title", "/lastPrompt"] {
-        let Some(text) = state
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .map(collapse_whitespace)
-            .filter(|text| !text.is_empty())
-            .map(|text| truncate(&text, 200))
-        else {
+        let Some(raw) = state.pointer(pointer).and_then(Value::as_str) else {
             continue;
         };
+        // The last prompt may be a slash command or injected context; a
+        // command only labels a session that has no title.
+        let raw = if pointer == "/lastPrompt" {
+            match prompt::classify(raw) {
+                Some(Prompt::Real(text)) => text,
+                Some(Prompt::Command(text)) if summaries.is_empty() => text,
+                _ => continue,
+            }
+        } else {
+            raw.to_string()
+        };
+        let text = collapse_whitespace(&raw);
+        if text.is_empty() {
+            continue;
+        }
+        let text = truncate(&text, 200);
         if !summaries.contains(&text) {
             summaries.push(text);
         }
@@ -195,9 +207,7 @@ fn parse_state(
 
 fn parse_timestamp(value: Option<&Value>) -> Option<i64> {
     match value? {
-        Value::String(timestamp) => chrono::DateTime::parse_from_rfc3339(timestamp)
-            .ok()
-            .map(|timestamp| timestamp.timestamp_millis()),
+        Value::String(timestamp) => parse_rfc3339_ms(timestamp),
         Value::Number(timestamp) => timestamp.as_i64().map(epoch_millis),
         _ => None,
     }
@@ -215,6 +225,45 @@ fn epoch_millis(timestamp: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_prompt_commands_and_context_never_outrank_a_title() {
+        let root = std::env::temp_dir().join(format!("agf-kimi-noise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sessions_root = root.join("sessions");
+        for (id, title, last) in [
+            ("titled", Some("Implement auth"), "/compact"),
+            (
+                "context",
+                Some("Fix CI"),
+                "<system-reminder>ctx</system-reminder>",
+            ),
+            ("untitled", None, "/compact"),
+        ] {
+            let dir = sessions_root.join("wd").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("state.json"),
+                serde_json::json!({"version": 2, "cwd": "/work/kimi", "createdAt": 1786000000000_i64,
+                    "updatedAt": 1786000123000_i64, "title": title, "lastPrompt": last})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let sessions = scan_from(&sessions_root, &root.join("session_index.jsonl")).unwrap();
+        let summaries = |id: &str| {
+            sessions
+                .iter()
+                .find(|session| session.session_id == id)
+                .unwrap()
+                .summaries
+                .clone()
+        };
+        assert_eq!(summaries("titled"), ["Implement auth"]);
+        assert_eq!(summaries("context"), ["Fix CI"]);
+        assert_eq!(summaries("untitled"), ["/compact"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn parses_v2_state_and_legacy_index_workdir() {

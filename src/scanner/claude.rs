@@ -1,13 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
-use rayon::prelude::*;
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::scanner::prompt::{self, Prompt};
 use crate::scanner::{collapse_whitespace, for_each_bounded_line_with_overflow, read_head_tail};
 
 /// Per-file I/O cap for `scan_session_metadata`. Files larger than the sum
@@ -30,6 +29,14 @@ const HEAD_BYTES: u64 = 16 * 1024;
 const TAIL_BYTES: u64 = 32 * 1024;
 const HISTORY_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SUMMARIES: usize = 10;
+/// Upper bound on transcript reader threads.
+const METADATA_WORKERS: usize = 8;
+/// Substrings that must appear in a transcript line for it to hold an
+/// `ai-title` or `away_summary` record; other lines are not parsed at all.
+const AI_TITLE_MARKER: &str = "\"ai-title\"";
+const AWAY_SUMMARY_MARKER: &str = "\"away_summary\"";
+/// Every record carries `cwd`; only a worktree session's contains this.
+const WORKTREE_MARKER: &str = "/.claude/worktrees/";
 
 #[derive(Deserialize)]
 struct ClaudeEntry {
@@ -44,6 +51,9 @@ struct SessionData {
     project: String,
     timestamp: f64,
     summaries: Vec<(f64, String)>, // (timestamp, display) pairs
+    /// Newest slash command / shell escape, shown only when the session has
+    /// no real prompt so the row is never blank.
+    command: Option<(f64, String)>,
 }
 
 /// Metadata extracted from per-session JSONL files.
@@ -102,61 +112,111 @@ fn list_session_files(
 fn scan_session_metadata(
     file_paths: Vec<(String, std::path::PathBuf)>,
 ) -> Result<HashMap<String, SessionMeta>, AgfError> {
-    let entries: Result<Vec<Option<(String, SessionMeta)>>, std::io::Error> = file_paths
-        .into_par_iter()
-        .map(|(session_id, file_path)| {
-            let ht = read_head_tail(&file_path, HEAD_BYTES, TAIL_BYTES).ok_or_else(|| {
-                std::io::Error::other(format!("could not read {}", file_path.display()))
-            })?;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-            let mut worktree: Option<String> = None;
-            let mut ai_title: Option<String> = None;
+    // Reading thousands of transcripts is I/O-latency bound, so a few
+    // workers pull files from a shared index (big transcripts cannot pile up
+    // on one worker). Plain scoped threads replace a rayon pool that was the
+    // only rayon use in the binary.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, METADATA_WORKERS)
+        .min(file_paths.len().max(1));
+    let next = AtomicUsize::new(0);
+    let results: Vec<std::io::Result<Vec<(String, SessionMeta)>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut found = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((session_id, file_path)) = file_paths.get(index) else {
+                            return Ok(found);
+                        };
+                        if let Some(meta) = read_session_meta(file_path)? {
+                            found.push((session_id.clone(), meta));
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            // Re-raise a reader panic as rayon did; `scan_all` isolates it.
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+            .collect()
+    });
+    let mut metadata = HashMap::new();
+    for result in results {
+        metadata.extend(result?);
+    }
+    Ok(metadata)
+}
 
-            // Head slice: scan for worktree (cwd) + aiTitle. First-match
-            // semantics for both, matching the pre-cap behavior.
-            for line in ht.head.lines() {
-                if worktree.is_some() && ai_title.is_some() {
-                    break;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                extract_worktree(&val, &mut worktree);
-                extract_ai_title(&val, &mut ai_title);
-            }
+/// Worktree and recap metadata of one transcript; `None` when it has neither.
+fn read_session_meta(file_path: &std::path::Path) -> std::io::Result<Option<SessionMeta>> {
+    let ht = read_head_tail(file_path, HEAD_BYTES, TAIL_BYTES)
+        .ok_or_else(|| std::io::Error::other(format!("could not read {}", file_path.display())))?;
 
-            // Tail slice: scan for the latest away_summary. For small files
-            // (`!truncated`) the head already contains every line, so skip
-            // the redundant tail pass.
-            let mut latest_recap: Option<String> = None;
-            let mut latest_recap_ts: Option<String> = None;
-            let scan_tail = if ht.truncated { &ht.tail } else { &ht.head };
-            for line in scan_tail.lines() {
-                let Ok(val) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                // Late aiTitle wins on small files; tail-late aiTitle on
-                // truncated files is rare but harmless to capture.
-                extract_ai_title(&val, &mut ai_title);
-                extract_recap(&val, &mut latest_recap, &mut latest_recap_ts);
-            }
+    let mut worktree: Option<String> = None;
+    let mut ai_title: Option<String> = None;
 
-            // Build recap: prepend "recap: " and optionally aiTitle
-            let recap = match (ai_title, latest_recap) {
-                (Some(title), Some(summary)) => Some(format!("recap: {title} — {summary}")),
-                (None, Some(summary)) => Some(format!("recap: {summary}")),
-                (Some(title), None) => Some(title),
-                (None, None) => None,
-            };
+    // Head slice: scan for worktree (cwd) + aiTitle. First-match
+    // semantics for both, matching the pre-cap behavior.
+    for line in ht.head.lines() {
+        if worktree.is_some() && ai_title.is_some() {
+            break;
+        }
+        // Most lines are large assistant/tool records. Parse only
+        // lines that can carry a field read here.
+        let wanted = (worktree.is_none() && line.contains(WORKTREE_MARKER))
+            || line.contains(AI_TITLE_MARKER);
+        if !wanted {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        extract_worktree(&val, &mut worktree);
+        extract_ai_title(&val, &mut ai_title);
+    }
 
-            if worktree.is_some() || recap.is_some() {
-                Ok(Some((session_id, SessionMeta { worktree, recap })))
-            } else {
-                Ok(None)
-            }
-        })
-        .collect();
-    Ok(entries?.into_iter().flatten().collect())
+    // Tail slice: scan for the latest away_summary. For small files
+    // (`!truncated`) the head already contains every line, so skip
+    // the redundant tail pass.
+    let mut latest_recap: Option<String> = None;
+    let mut latest_recap_ts: Option<String> = None;
+    let scan_tail = if ht.truncated { &ht.tail } else { &ht.head };
+    for line in scan_tail.lines() {
+        if !line.contains(AI_TITLE_MARKER) && !line.contains(AWAY_SUMMARY_MARKER) {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        // Late aiTitle wins on small files; tail-late aiTitle on
+        // truncated files is rare but harmless to capture.
+        extract_ai_title(&val, &mut ai_title);
+        extract_recap(&val, &mut latest_recap, &mut latest_recap_ts);
+    }
+
+    // Build recap: prepend "recap: " and optionally aiTitle
+    let recap = match (ai_title, latest_recap) {
+        (Some(title), Some(summary)) => Some(format!("recap: {title} — {summary}")),
+        (None, Some(summary)) => Some(format!("recap: {summary}")),
+        (Some(title), None) => Some(title),
+        (None, None) => None,
+    };
+
+    if worktree.is_some() || recap.is_some() {
+        Ok(Some(SessionMeta { worktree, recap }))
+    } else {
+        Ok(None)
+    }
 }
 
 fn extract_worktree(val: &Value, worktree: &mut Option<String>) {
@@ -164,7 +224,7 @@ fn extract_worktree(val: &Value, worktree: &mut Option<String>) {
         return;
     }
     if let Some(cwd) = val.get("cwd").and_then(|c| c.as_str())
-        && let Some((_, wt)) = cwd.split_once("/.claude/worktrees/")
+        && let Some((_, wt)) = cwd.split_once(WORKTREE_MARKER)
         && !wt.is_empty()
     {
         *worktree = Some(wt.to_string());
@@ -228,13 +288,16 @@ fn read_git_branch(project_path: &str) -> Option<String> {
 }
 
 pub fn scan() -> Result<Vec<Session>, AgfError> {
-    let claude_dir = crate::config::claude_dir()?;
+    scan_from(&crate::config::claude_dir()?)
+}
+
+fn scan_from(claude_dir: &std::path::Path) -> Result<Vec<Session>, AgfError> {
     let path = claude_dir.join("history.jsonl");
     if !path.exists() {
         return Ok(Vec::new());
     }
 
-    let session_files = list_session_files(&claude_dir)?;
+    let session_files = list_session_files(claude_dir)?;
     let existing_ids: HashSet<String> = session_files.iter().map(|(id, _)| id.clone()).collect();
     let session_meta = scan_session_metadata(session_files)?;
     let mut branch_cache: HashMap<String, Option<String>> = HashMap::new();
@@ -281,6 +344,7 @@ pub fn scan() -> Result<Vec<Session>, AgfError> {
                     project: entry.project.clone().unwrap_or_default(),
                     timestamp: ts,
                     summaries: Vec::new(),
+                    command: None,
                 });
 
             // Keep the latest timestamp and project
@@ -291,10 +355,22 @@ pub fn scan() -> Result<Vec<Session>, AgfError> {
                 }
             }
 
-            if let Some(display) = entry.display {
-                // Collapse multi-line content (e.g. pasted text) into a single line.
-                let display = collapse_whitespace(&display);
-                if !display.is_empty() {
+            // Slash commands (`/exit`, `/model`) and injected wrappers are not
+            // prompts: they would otherwise become the newest summary.
+            match entry.display.as_deref().and_then(prompt::classify) {
+                None => {}
+                Some(Prompt::Command(command)) => {
+                    if data
+                        .command
+                        .as_ref()
+                        .is_none_or(|(newest, _)| ts >= *newest)
+                    {
+                        data.command = Some((ts, collapse_whitespace(&command)));
+                    }
+                }
+                Some(Prompt::Real(display)) => {
+                    // Collapse multi-line content (e.g. pasted text) into a single line.
+                    let display = collapse_whitespace(&display);
                     if data.summaries.len() < MAX_SUMMARIES {
                         data.summaries.push((ts, display));
                     } else if let Some((oldest_index, _)) =
@@ -351,7 +427,10 @@ pub fn scan() -> Result<Vec<Session>, AgfError> {
             // Sort summaries newest-first
             data.summaries
                 .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let summaries: Vec<String> = data.summaries.into_iter().map(|(_, s)| s).collect();
+            let mut summaries: Vec<String> = data.summaries.into_iter().map(|(_, s)| s).collect();
+            if summaries.is_empty() {
+                summaries.extend(data.command.map(|(_, command)| command));
+            }
 
             let recap = meta.and_then(|m| m.recap.clone());
 
@@ -524,6 +603,87 @@ mod tests {
         assert_eq!(m.worktree.as_deref(), Some("feature-x"));
         assert_eq!(m.recap.as_deref(), Some("recap: latest recap"));
 
+        let _ = fs::remove_dir_all(&claude_dir);
+    }
+
+    fn write_history(claude_dir: &std::path::Path, rows: &[(&str, &str, u64)]) {
+        let mut f = fs::File::create(claude_dir.join("history.jsonl")).unwrap();
+        for (sid, display, ts) in rows {
+            let row = serde_json::json!({
+                "display": display,
+                "pastedContents": {},
+                "project": "/tmp/agf-claude-fixture",
+                "sessionId": sid,
+                "timestamp": ts,
+            });
+            writeln!(f, "{row}").unwrap();
+        }
+    }
+
+    #[test]
+    fn slash_commands_never_become_the_summary_unless_nothing_else_exists() {
+        let claude_dir = make_claude_dir("summary-noise");
+        touch_session(&claude_dir, "-tmp-p", "mixed");
+        touch_session(&claude_dir, "-tmp-p", "only-commands");
+        touch_session(&claude_dir, "-tmp-p", "wrapped");
+        write_history(
+            &claude_dir,
+            &[
+                ("mixed", "first real prompt", 1),
+                ("mixed", "/model", 2),
+                ("mixed", "second\n  real prompt", 3),
+                ("mixed", "/exit", 4),
+                ("only-commands", "/clear", 5),
+                ("only-commands", "/exit", 6),
+                (
+                    "wrapped",
+                    "<command-name>/compact</command-name><command-args></command-args>",
+                    7,
+                ),
+                ("wrapped", "[Request interrupted by user]", 8),
+                (
+                    "wrapped",
+                    "<local-command-stdout>Bye!</local-command-stdout>",
+                    9,
+                ),
+                (
+                    "wrapped",
+                    "Caveat: The messages below were generated by the user while running local commands. DO NOT respond.",
+                    10,
+                ),
+            ],
+        );
+
+        let sessions: HashMap<String, Session> = scan_from(&claude_dir)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.session_id.clone(), s))
+            .collect();
+        assert_eq!(
+            sessions["mixed"].summaries,
+            ["second real prompt", "first real prompt"]
+        );
+        // Commands only: keep the newest one so the row is not blank.
+        assert_eq!(sessions["only-commands"].summaries, ["/exit"]);
+        assert_eq!(sessions["wrapped"].summaries, ["/compact"]);
+        let _ = fs::remove_dir_all(&claude_dir);
+    }
+
+    #[test]
+    fn many_newer_commands_cannot_evict_older_real_prompts() {
+        let claude_dir = make_claude_dir("summary-eviction");
+        touch_session(&claude_dir, "-tmp-p", "sid");
+        let mut rows = vec![("sid", "the only real prompt".to_string(), 1)];
+        for ts in 2..(MAX_SUMMARIES as u64 + 20) {
+            rows.push(("sid", "/clear".to_string(), ts));
+        }
+        let rows: Vec<(&str, &str, u64)> = rows
+            .iter()
+            .map(|(sid, d, ts)| (*sid, d.as_str(), *ts))
+            .collect();
+        write_history(&claude_dir, &rows);
+        let sessions = scan_from(&claude_dir).unwrap();
+        assert_eq!(sessions[0].summaries, ["the only real prompt"]);
         let _ = fs::remove_dir_all(&claude_dir);
     }
 

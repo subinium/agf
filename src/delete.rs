@@ -122,6 +122,38 @@ fn delete_agent_sessions(agent: Agent, ids: &HashSet<&str>) -> Result<HashSet<St
             io::ErrorKind::Unsupported,
             "Antigravity deletion is disabled: use agy's /resume picker so conversation databases, artifacts, and active sessions stay consistent",
         )),
+        Agent::Copilot => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Copilot CLI deletion is disabled: its session index and cloud-synced session state must change together",
+        )),
+        Agent::Auggie => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Auggie deletion is disabled: a session's transcript and its <id>.files folder must be removed together by Auggie",
+        )),
+        Agent::Kilo => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Kilo Code deletion is disabled: use `kilo session delete` so child sessions, event logs and background jobs stay consistent",
+        )),
+        Agent::Cline => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Cline deletion is disabled: use `cline history delete` so the shared index, transcripts and git checkpoint refs stay consistent",
+        )),
+        Agent::Crush => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Crush deletion is disabled: use `crush session delete` in the project so messages, files and child sessions are removed together",
+        )),
+        Agent::Vibe => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Mistral Vibe deletion is disabled: Vibe's app server owns its session index, transcripts and child sessions",
+        )),
+        Agent::Droid => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Factory Droid deletion is disabled: sessions are synced and carry settings sidecars Droid manages",
+        )),
+        Agent::Goose => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Goose deletion is disabled: use `goose session remove` so messages, usage, tags and child sessions stay consistent",
+        )),
     }
 }
 
@@ -639,6 +671,26 @@ mod tests {
             delete_agent_sessions(Agent::Muse, &ids(&["0198f0aa-1111-7000-8000-0000000000aa"]))
                 .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn new_harness_deletion_is_refused_without_opening_their_stores() {
+        for agent in [
+            Agent::Goose,
+            Agent::Copilot,
+            Agent::Auggie,
+            Agent::Kilo,
+            Agent::Cline,
+            Agent::Crush,
+            Agent::Vibe,
+            Agent::Droid,
+        ] {
+            assert!(!agent.supports_delete());
+            let error = delete_agent_sessions(agent, &ids(&["session-1"])).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{agent}");
+            let selection = HashMap::from([(agent, HashSet::from(["session-1".to_owned()]))]);
+            assert!(delete_selection(&selection).is_empty());
+        }
     }
 
     #[test]

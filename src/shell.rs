@@ -65,11 +65,25 @@ impl CommandShell {
     /// literal for this shell.
     ///
     /// POSIX: `'...'` with embedded `'` written as `'\''`.
-    /// PowerShell: `'...'` with embedded `'` written as `''`.
+    /// PowerShell: `'...'` with every embedded single quote doubled. PowerShell
+    /// also ends a single-quoted string at the typographic quotes U+2018,
+    /// U+2019, U+201A and U+201B, and reads any of them doubled as that one
+    /// character, so they are doubled too.
     pub fn quote(&self, s: &str) -> String {
         match self {
             Self::Posix => format!("'{}'", s.replace('\'', "'\\''")),
-            Self::PowerShell => format!("'{}'", s.replace('\'', "''")),
+            Self::PowerShell => {
+                let mut quoted = String::with_capacity(s.len() + 2);
+                quoted.push('\'');
+                for c in s.chars() {
+                    if is_powershell_single_quote(c) {
+                        quoted.push(c);
+                    }
+                    quoted.push(c);
+                }
+                quoted.push('\'');
+                quoted
+            }
         }
     }
 
@@ -449,6 +463,11 @@ const POWERSHELL_WRAPPER: &str = r#"function agf {
     }
 }"#;
 
+/// The characters PowerShell's tokenizer treats as a single quote.
+fn is_powershell_single_quote(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +560,25 @@ mod tests {
     fn powershell_quote_doubles_single_quote() {
         let s = CommandShell::PowerShell.quote("Jon's files");
         assert_eq!(s, "'Jon''s files'");
+    }
+
+    #[test]
+    fn powershell_quote_doubles_typographic_single_quotes() {
+        let shell = CommandShell::PowerShell;
+        // PowerShell also ends a single-quoted string at U+2018..=U+201B; a
+        // session id like this one must not escape the literal.
+        assert_eq!(
+            shell.quote("x\u{2019};calc;\u{2018}"),
+            "'x\u{2019}\u{2019};calc;\u{2018}\u{2018}'"
+        );
+        assert_eq!(
+            shell.quote("\u{201a}\u{201b}'"),
+            "'\u{201a}\u{201a}\u{201b}\u{201b}'''"
+        );
+        // Double quotes, `$` and backticks are literal inside '...'.
+        assert_eq!(shell.quote("\u{201c}a\"$b`c"), "'\u{201c}a\"$b`c'");
+        // POSIX single quotes end only at ASCII '.
+        assert_eq!(CommandShell::Posix.quote("x\u{2019}"), "'x\u{2019}'");
     }
 
     #[test]

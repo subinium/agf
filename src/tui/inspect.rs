@@ -105,23 +105,13 @@ fn preview_rows(session: &Session, width: usize, palette: Palette) -> Vec<Inspec
     rows
 }
 
-fn scroll_rows(ui: &slt::Context, offset: &mut usize, total: usize, viewport: usize) {
+/// PgUp/PgDn, Home/End and the wheel scroll a read-only page.
+fn scroll_rows(ui: &mut slt::Context, offset: &mut usize, total: usize, viewport: usize) {
     let maximum = total.saturating_sub(viewport.max(1));
-    *offset = (*offset).min(maximum);
     let page = viewport.saturating_sub(1).max(1);
-    if ui.key_code(slt::KeyCode::Home) {
-        *offset = 0;
-    } else if ui.key_code(slt::KeyCode::End) {
-        *offset = maximum;
-    } else if ui.key_code(slt::KeyCode::PageUp) {
-        *offset = offset.saturating_sub(page);
-    } else if ui.key_code(slt::KeyCode::PageDown) {
-        *offset = offset.saturating_add(page).min(maximum);
-    } else if ui.scroll_up() {
-        *offset = offset.saturating_sub(1);
-    } else if ui.scroll_down() {
-        *offset = offset.saturating_add(1).min(maximum);
-    }
+    let scroll = Motion::read_pages(ui).with_wheel(ui);
+    // Offsets run 0..=maximum, so the motion runs over maximum + 1 positions.
+    *offset = scroll.clamp(*offset, maximum + 1, page);
 }
 
 fn render_rows(
@@ -184,27 +174,19 @@ fn line_position(offset: usize, viewport: usize, total: usize) -> String {
 }
 
 pub(super) fn preview(ui: &mut slt::Context, app: &mut App, _result: &mut Option<String>) {
-    if ui.key_code(slt::KeyCode::Esc)
-        || ui.key_code(slt::KeyCode::Left)
-        || ui.key_mod('h', slt::KeyModifiers::CONTROL)
-    {
+    if take_back(ui) || take_ctrl(ui, 'h') > 0 || app.action_session().is_none() {
         app.active_session = None;
         app.preview_scroll = 0;
         app.mode = Mode::Browse;
         return;
     }
-    if app.action_session().is_none() {
-        app.active_session = None;
-        app.preview_scroll = 0;
-        app.mode = Mode::Browse;
-        return;
-    }
-    if ui.key_code(slt::KeyCode::Enter) {
+    if take_select(ui) {
         app.action_index = 0;
         app.mode = Mode::ActionSelect;
         return;
     }
-    if ui.key_code(slt::KeyCode::F(1)) {
+    // The frame dispatcher opens Help first; this covers a direct caller.
+    if take_code(ui, slt::KeyCode::F(1)) > 0 {
         app.help_return_mode = Mode::Preview;
         app.help_scroll = 0;
         app.help_settings = false;
@@ -212,20 +194,15 @@ pub(super) fn preview(ui: &mut slt::Context, app: &mut App, _result: &mut Option
         return;
     }
 
-    let up = ui.key_code(slt::KeyCode::Up)
-        || ui.key_mod('p', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('k', slt::KeyModifiers::CONTROL);
-    let down = ui.key_code(slt::KeyCode::Down)
-        || ui.key_mod('n', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('j', slt::KeyModifiers::CONTROL);
-    if up && app.selected > 0 {
-        app.selected -= 1;
-        app.adjust_scroll();
-        app.capture_active_session();
-    } else if down && app.selected + 1 < app.filtered_indices.len() {
-        app.selected += 1;
-        app.adjust_scroll();
-        app.capture_active_session();
+    // Up/Down step through the browse results; the page keys scroll below.
+    let step = Motion::read_lines(ui);
+    if !step.is_empty() {
+        let selected = step.clamp(app.selected, app.filtered_indices.len(), 1);
+        if selected != app.selected {
+            app.selected = selected;
+            app.adjust_scroll();
+            app.capture_active_session();
+        }
     }
 
     let Some(session) = app.action_session() else {
@@ -240,8 +217,8 @@ pub(super) fn preview(ui: &mut slt::Context, app: &mut App, _result: &mut Option
     let viewport = (height as usize).saturating_sub(CHROME_HEIGHT);
     let palette = app.palette;
     let rows = preview_rows(session, (ui.width() as usize).saturating_sub(2), palette);
-    // A named hook also catches an identity changed by the parent between frames.
-    let previous = ui.use_state_named("agf.inspect.preview_identity", || None::<SessionIdentity>);
+    // A keyed hook also catches an identity changed by the parent between frames.
+    let previous = ui.use_state_keyed("agf.inspect.preview_identity", || None::<SessionIdentity>);
     if previous.get(ui).as_ref() != Some(&identity) {
         app.preview_scroll = 0;
         *previous.get_mut(ui) = Some(identity);
@@ -257,7 +234,7 @@ pub(super) fn preview(ui: &mut slt::Context, app: &mut App, _result: &mut Option
     let _ = ui.container().h(height).col(|ui| {
         header(ui, "Session Detail", Some(&detail));
         render_rows(ui, &rows, app.preview_scroll, viewport, None, palette);
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui.separator().color(palette.border);
         footer(
             ui,
             &[
@@ -271,12 +248,18 @@ pub(super) fn preview(ui: &mut slt::Context, app: &mut App, _result: &mut Option
 }
 
 fn keys_rows(width: usize, palette: Palette) -> Vec<InspectRow> {
+    // Lists of sessions stop at either end; the short menus wrap around on
+    // single steps. Page and first/last keys never wrap.
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
             "Browse",
             &[
                 ("Type", "Search sessions"),
                 ("Up/Down", "Navigate sessions"),
+                ("Ctrl+P/Ctrl+N", "Previous/next session"),
+                ("PgUp/PgDn", "Page up/down"),
+                ("Ctrl+Home/End", "First/last session"),
+                ("Wheel", "Navigate sessions"),
                 ("Tab/Shift+Tab", "Next/previous agent"),
                 ("Enter", "Open actions"),
                 ("Ctrl+L", "Session details"),
@@ -290,6 +273,7 @@ fn keys_rows(width: usize, palette: Palette) -> Vec<InspectRow> {
                 ("Esc", "Quit"),
                 ("? [ ]", "Literal search characters"),
                 ("Left/Right", "Move search caret"),
+                ("Home/End", "Search caret to start/end"),
             ],
         ),
         (
@@ -299,45 +283,58 @@ fn keys_rows(width: usize, palette: Palette) -> Vec<InspectRow> {
                 ("PgUp/PgDn", "Scroll details"),
                 ("Home/End", "First/last detail page"),
                 ("Wheel", "Scroll details"),
-                ("Enter", "Open actions"),
-                ("Esc/Left", "Back to browse"),
+                ("Enter/Right", "Open actions"),
+                ("Esc/Left/Bksp", "Back to browse"),
                 ("F1", "Help & Settings"),
             ],
         ),
         (
             "Action menu",
             &[
-                ("Up/Down", "Select option"),
+                ("Up/Down", "Select option, wrapping"),
                 ("Tab/Shift+Tab", "Next/previous option"),
+                ("j/k", "Next/previous option"),
+                ("PgUp/PgDn", "Page up/down"),
+                ("Home/End", "First/last option"),
                 ("1-9", "Choose numbered action"),
-                ("Enter", "Choose selected action"),
-                ("Esc", "Back"),
+                ("Enter/Right", "Choose selected action"),
+                ("Esc/Left/Bksp", "Back"),
             ],
         ),
         (
             "Agent menu",
             &[
-                ("Up/Down", "Select agent"),
+                ("Up/Down", "Select agent, wrapping"),
                 ("Tab/Shift+Tab", "Next/previous agent"),
+                ("j/k", "Next/previous agent"),
+                ("PgUp/PgDn", "Page up/down"),
+                ("Home/End", "First/last agent"),
                 ("1-9", "Open numbered agent's modes"),
-                ("Enter", "Open selected agent's modes"),
-                ("Esc", "Back without launching"),
+                ("Enter/Right", "Open selected agent's modes"),
+                ("Esc/Left/Bksp", "Back without launching"),
             ],
         ),
         (
             "Launch / resume modes",
             &[
-                ("Up/Down", "Select launch mode"),
+                ("Up/Down", "Select mode, wrapping"),
                 ("Tab/Shift+Tab", "Next/previous launch mode"),
+                ("j/k", "Next/previous launch mode"),
+                ("PgUp/PgDn", "Page up/down"),
+                ("Home/End", "First/last mode"),
                 ("1-9", "Launch with numbered mode"),
-                ("Enter", "Launch with selected mode"),
-                ("Esc", "Back without launching"),
+                ("Enter/Right", "Launch with selected mode"),
+                ("Esc/Left/Bksp", "Back without launching"),
             ],
         ),
         (
             "Project groups",
             &[
                 ("Up/Down", "Navigate groups and sessions"),
+                ("PgUp/PgDn", "Page up/down"),
+                ("Home/End", "First/last row"),
+                ("Right", "Expand group, then enter it"),
+                ("Left", "Collapse group, or go to it"),
                 ("Enter/Space", "Expand/collapse group"),
                 ("Enter", "Open actions on a session"),
                 ("Ctrl+L", "Session details"),
@@ -348,6 +345,8 @@ fn keys_rows(width: usize, palette: Palette) -> Vec<InspectRow> {
             "Bulk delete",
             &[
                 ("Up/Down", "Navigate sessions"),
+                ("PgUp/PgDn", "Page up/down"),
+                ("Home/End", "First/last session"),
                 ("Space", "Toggle selection and advance"),
                 ("Enter", "Review deletion"),
                 ("Esc", "Cancel selection"),
@@ -358,7 +357,7 @@ fn keys_rows(width: usize, palette: Palette) -> Vec<InspectRow> {
             &[
                 ("Arrows", "Choose delete or cancel"),
                 ("Enter", "Confirm selected choice"),
-                ("Esc", "Back without deleting"),
+                ("Esc/Bksp", "Back without deleting"),
             ],
         ),
         (
@@ -372,6 +371,7 @@ fn keys_rows(width: usize, palette: Palette) -> Vec<InspectRow> {
                 ("Enter/Space", "Change selected setting"),
                 ("+/-", "Adjust history entries (1-50)"),
                 ("Esc/F1", "Return to previous view"),
+                ("Left/Bksp", "Return to previous view"),
             ],
         ),
     ];
@@ -482,8 +482,26 @@ fn reveal_setting(offset: &mut usize, range: &std::ops::Range<usize>, viewport: 
     }
 }
 
-fn update_setting(ui: &slt::Context, app: &mut App) -> bool {
-    let toggle = ui.key_code(slt::KeyCode::Enter) || ui.key(' ');
+/// Setting edits pressed this frame: Enter/Space toggle, +/= and - adjust.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SettingEdit {
+    toggle: bool,
+    increase: bool,
+    decrease: bool,
+}
+
+impl SettingEdit {
+    fn take(ui: &mut slt::Context) -> Self {
+        Self {
+            toggle: take_keys(ui, |key| key.code == slt::KeyCode::Enter) + take_char(ui, ' ') > 0,
+            increase: take_char(ui, '+') + take_char(ui, '=') > 0,
+            decrease: take_char(ui, '-') > 0,
+        }
+    }
+}
+
+fn update_setting(edit: SettingEdit, app: &mut App) -> bool {
+    let toggle = edit.toggle;
     match app.help_selected {
         0 if toggle => {
             app.include_summaries = !app.include_summaries;
@@ -492,9 +510,9 @@ fn update_setting(ui: &slt::Context, app: &mut App) -> bool {
         }
         1 => {
             let previous = app.summary_search_count;
-            if ui.key('+') || ui.key('=') {
+            if edit.increase {
                 app.summary_search_count = previous.saturating_add(1).min(50);
-            } else if ui.key('-') {
+            } else if edit.decrease {
                 app.summary_search_count = previous.saturating_sub(1).max(1);
             }
             if previous != app.summary_search_count {
@@ -517,12 +535,12 @@ fn update_setting(ui: &slt::Context, app: &mut App) -> bool {
 }
 
 pub(super) fn help(ui: &mut slt::Context, app: &mut App) {
-    if ui.key_code(slt::KeyCode::Esc) || ui.key_code(slt::KeyCode::F(1)) {
+    if take_back(ui) || take_code(ui, slt::KeyCode::F(1)) > 0 {
         app.mode = app.help_return_mode;
         return;
     }
     let switched =
-        ui.consume_key_code(slt::KeyCode::Tab) || ui.consume_key_code(slt::KeyCode::BackTab);
+        (take_code(ui, slt::KeyCode::Tab) + take_code(ui, slt::KeyCode::BackTab)) % 2 == 1;
     if switched {
         app.help_settings = !app.help_settings;
         app.help_scroll = 0;
@@ -533,31 +551,20 @@ pub(super) fn help(ui: &mut slt::Context, app: &mut App) {
     let width = (ui.width() as usize).saturating_sub(2);
     let geometry = (width, viewport);
     let previous_geometry =
-        ui.use_state_named("agf.inspect.help_geometry", || None::<(usize, usize)>);
+        ui.use_state_keyed("agf.inspect.help_geometry", || None::<(usize, usize)>);
     let geometry_changed = *previous_geometry.get(ui) != Some(geometry);
     *previous_geometry.get_mut(ui) = Some(geometry);
     let rows = if app.help_settings {
         app.help_selected = app.help_selected.min(3);
         let previous = app.help_selected;
-        let up = ui.key_code(slt::KeyCode::Up)
-            || ui.key_mod('p', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('k', slt::KeyModifiers::CONTROL);
-        let down = ui.key_code(slt::KeyCode::Down)
-            || ui.key_mod('n', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('j', slt::KeyModifiers::CONTROL);
-        if up {
-            app.help_selected = app.help_selected.saturating_sub(1);
-        } else if down {
-            app.help_selected = app.help_selected.saturating_add(1).min(3);
-        }
+        let step = Motion::read_lines(ui);
+        let (up, down) = (step.contains(Step::Up), step.contains(Step::Down));
+        app.help_selected = step.clamp(app.help_selected, 4, 1);
         let rows = settings_rows(app, width, viewport);
         scroll_rows(ui, &mut app.help_scroll, rows.len(), viewport);
         let range = setting_range(&rows, app.help_selected);
-        let editing = ui.key_code(slt::KeyCode::Enter)
-            || ui.key(' ')
-            || ui.key('+')
-            || ui.key('=')
-            || ui.key('-');
+        let edit = SettingEdit::take(ui);
+        let editing = edit != SettingEdit::default();
         let visible =
             range.start >= app.help_scroll && range.end <= app.help_scroll.saturating_add(viewport);
         if geometry_changed || switched || up || down || editing {
@@ -568,7 +575,7 @@ pub(super) fn help(ui: &mut slt::Context, app: &mut App) {
             && !switched
             && previous == app.help_selected
             && visible
-            && update_setting(ui, app)
+            && update_setting(edit, app)
         {
             app.save_settings();
         }
@@ -606,7 +613,7 @@ pub(super) fn help(ui: &mut slt::Context, app: &mut App) {
                 });
             ui.text(truncate_str(&message, width)).fg(color);
         });
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui.separator().color(palette.border);
         if app.help_settings {
             let edit = if app.help_selected == 1 {
                 ("+/-", "Adjust")
@@ -667,16 +674,12 @@ mod tests {
                 interactive: true,
             })
             .collect::<Vec<_>>();
-        let session_index = sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| (session.identity(), index))
-            .collect();
-        App {
+        let mut app = App {
             filtered_indices: (0..sessions.len()).collect(),
-            match_positions: vec![Vec::new(); sessions.len()],
+            search: SearchState::default(),
             sessions,
-            session_index,
+            session_index: HashMap::new(),
+            project_widths: Vec::new(),
             selected: 0,
             query: String::new(),
             mode: Mode::Help,
@@ -723,7 +726,11 @@ mod tests {
             scan_fingerprints: HashMap::new(),
             deleted_tombstones: HashMap::new(),
             fuzzy: FuzzyMatcher::new(),
-        }
+            listable_count: 0,
+        };
+        app.rebuild_session_index();
+        app.recount_agents();
+        app
     }
 
     fn help_step(backend: &mut TestBackend, app: &mut App, events: EventBuilder) {
@@ -1553,7 +1560,7 @@ mod tests {
             assert!(range.end <= app.help_scroll + 2);
             backend.render_with_events(EventBuilder::new().key_code(key).build(), 0, 0, |ui| {
                 // Check the edit reducer without persisting the user's settings.
-                assert!(update_setting(ui, &mut app));
+                assert!(update_setting(SettingEdit::take(ui), &mut app));
             });
             assert_eq!(app.include_summaries, enabled);
             help_step(&mut backend, &mut app, EventBuilder::new());
@@ -1609,7 +1616,7 @@ mod tests {
         ] {
             backend.render_with_events(EventBuilder::new().key_code(key).build(), 0, 0, |ui| {
                 // Exercise the reducer without saving the user's configuration.
-                assert!(update_setting(ui, &mut app));
+                assert!(update_setting(SettingEdit::take(ui), &mut app));
             });
             help_step(&mut backend, &mut app, EventBuilder::new());
             backend.assert_line_contains(3, "Appearance");
@@ -1634,7 +1641,7 @@ mod tests {
             app.help_selected = selected;
             backend.render_with_events(EventBuilder::new().key_code(key).build(), 0, 0, |ui| {
                 // Exercise the same reducer without writing the user's configuration.
-                assert!(update_setting(ui, &mut app));
+                assert!(update_setting(SettingEdit::take(ui), &mut app));
             });
         }
         assert!(app.include_summaries);
@@ -1643,7 +1650,7 @@ mod tests {
         for (count, key) in [(1, '-'), (50, '+')] {
             app.summary_search_count = count;
             backend.render_with_events(EventBuilder::new().key(key).build(), 0, 0, |ui| {
-                assert!(!update_setting(ui, &mut app));
+                assert!(!update_setting(SettingEdit::take(ui), &mut app));
             });
             assert_eq!(app.summary_search_count, count);
         }

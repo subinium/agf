@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
 
+use super::prompt::{self, Prompt};
 use super::{collapse_whitespace, project_name_from_path, truncate};
 
 const MAX_SUMMARY_CHARS: usize = 160;
@@ -224,6 +225,8 @@ fn scan_db(conn: &Connection, sessions: &mut HashMap<String, Session>) -> Result
 #[derive(Default)]
 struct Transcript {
     prompt: Option<String>,
+    /// First slash command, used only when no real prompt is found.
+    command: Option<String>,
     timestamp: i64,
 }
 
@@ -286,6 +289,9 @@ fn read_transcript_windows(
     if transcript.timestamp <= 0 {
         transcript.timestamp = mtime;
     }
+    if transcript.prompt.is_none() {
+        transcript.prompt = transcript.command.take();
+    }
     Ok(transcript)
 }
 
@@ -307,7 +313,17 @@ fn read_transcript_records(bytes: &[u8], transcript: &mut Transcript) {
                 .get("content")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            transcript.prompt = Some(truncate(&clean_user_prompt(content), MAX_SUMMARY_CHARS));
+            match prompt::classify(&clean_user_prompt(content)) {
+                Some(Prompt::Real(text)) => {
+                    transcript.prompt = Some(truncate(&text, MAX_SUMMARY_CHARS));
+                }
+                Some(Prompt::Command(text)) => {
+                    transcript
+                        .command
+                        .get_or_insert_with(|| truncate(&text, MAX_SUMMARY_CHARS));
+                }
+                None => {}
+            }
         }
     }
 }
@@ -359,18 +375,25 @@ pub(crate) fn parse_workspace_uri(raw: &str) -> String {
 }
 
 fn native_workspace_path(uri: &str) -> Option<String> {
-    let url = validated_file_url(uri, cfg!(windows))?;
     // Native conversion owns drive/UNC handling. Never build Windows paths on Unix.
-    let path = url.to_file_path().ok()?;
-    path.is_absolute().then_some(())?;
-    path.into_os_string().into_string().ok()
+    let path = validated_file_path(uri, cfg!(windows))?;
+    std::path::Path::new(&path).is_absolute().then_some(path)
 }
 
-/// Validate before WHATWG parsing can normalize traversal, controls, or backslashes.
-fn validated_file_url(uri: &str, windows: bool) -> Option<url::Url> {
+/// Validate a `file:` URI and convert it to a native path string.
+///
+/// Every check runs on the raw text and its strictly percent-decoded path, so
+/// nothing a URL parser would normalize (traversal, controls, backslashes,
+/// `|` drive letters, encoded separators, dot segments, query, fragment,
+/// userinfo, ports) can reach the result. Hosts are limited to plain ASCII
+/// names and canonical IPv4, which a WHATWG parser leaves unchanged apart
+/// from lowercasing; anything it would rewrite (IDNA, shorthand or hex IPv4)
+/// is rejected instead of guessed.
+fn validated_file_path(uri: &str, windows: bool) -> Option<String> {
     if !uri.get(..7)?.eq_ignore_ascii_case("file://")
         || uri.chars().any(|c| c.is_control() || c == '\\')
         || uri.trim() != uri
+        || uri.contains(['?', '#'])
     {
         return None;
     }
@@ -385,47 +408,90 @@ fn validated_file_url(uri: &str, windows: bool) -> Option<url::Url> {
     {
         return None;
     }
-    let url = url::Url::parse(uri).ok()?;
-    if url.scheme() != "file"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || (!authority.is_empty()
-            && !authority.eq_ignore_ascii_case("localhost")
-            && url.host_str().is_none())
-    {
-        return None;
-    }
-    let decoded = strict_percent_decode(url.path())?;
-    if !decoded.starts_with('/') || decoded.starts_with("//") {
-        return None;
-    }
+    // `file://localhost/x` and `file:///x` both name the local host.
+    let host = if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
+        None
+    } else {
+        Some(unc_host(authority)?)
+    };
+    let decoded = format!("/{raw_path}");
     let has_drive = decoded
         .as_bytes()
         .get(1)
         .is_some_and(u8::is_ascii_alphabetic)
         && decoded.as_bytes().get(2) == Some(&b':');
-    if windows {
-        let components = if url.host_str().is_some() {
+    if !windows {
+        return (host.is_none() && !has_drive).then_some(decoded);
+    }
+    // Decoded segments can contain neither `/` nor `\\` (see
+    // `strict_percent_decode`), so swapping separators is exact.
+    let (prefix, components) = match host {
+        Some(host) => {
             if decoded == "/" || has_drive {
                 return None;
             }
-            &decoded[1..]
-        } else {
+            (format!("\\\\{host}"), &decoded[1..])
+        }
+        None => {
             if !has_drive || decoded.as_bytes().get(3) != Some(&b'/') {
                 return None;
             }
-            &decoded[4..]
-        };
-        if components
-            .split('/')
-            .any(|part| !safe_windows_component(part))
-        {
-            return None;
+            (decoded[1..3].to_string(), &decoded[4..])
         }
-    } else if url.host_str().is_some() || has_drive {
+    };
+    if components
+        .split('/')
+        .any(|part| !safe_windows_component(part))
+    {
         return None;
     }
-    Some(url)
+    Some(format!("{prefix}\\{}", components.replace('/', "\\")))
+}
+
+/// A UNC server name, lowercased as a WHATWG parser serializes it. ASCII
+/// names without forbidden host code points pass through unchanged; hosts
+/// the parser would rewrite (IDNA labels, non-canonical IPv4 such as
+/// `127.1` or `0x7f.0.0.1`) are rejected rather than reproduced.
+fn unc_host(authority: &str) -> Option<String> {
+    const FORBIDDEN: &[char] = &[
+        '#', '%', '/', ':', '<', '>', '?', '@', '[', '\\', ']', '^', '|',
+    ];
+    // An empty first label is never a server name, and `.` / `..` would
+    // make `\\.\pipe\x` (the Win32 device namespace) or `\\..\x`.
+    if authority.is_empty()
+        || authority.starts_with('.')
+        || !authority
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !FORBIDDEN.contains(&c))
+    {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    let mut labels: Vec<&str> = host.split('.').collect();
+    if labels.len() > 1 && labels.last() == Some(&"") {
+        labels.pop();
+    }
+    if labels.iter().any(|label| label.starts_with("xn--")) {
+        return None;
+    }
+    // WHATWG "ends in a number": such hosts are parsed as IPv4.
+    let last = labels.last()?;
+    let ends_in_number = (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if ends_in_number {
+        let parts: Vec<&str> = host.split('.').collect();
+        let canonical = parts.len() == 4
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && (part.len() == 1 || !part.starts_with('0'))
+                    && part.parse::<u8>().is_ok()
+            });
+        return canonical.then_some(host);
+    }
+    Some(host)
 }
 
 fn safe_windows_component(part: &str) -> bool {
@@ -490,15 +556,8 @@ fn parse_timestamp(s: &str) -> i64 {
 }
 
 fn parse_iso8601_ms(s: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.timestamp_millis())
-        .or_else(|| {
-            // Try parsing "YYYY-MM-DD HH:MM:SS.ssssss+00:00"
-            chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%:z")
-                .ok()
-                .map(|dt| dt.timestamp_millis())
-        })
+    // Also "YYYY-MM-DD HH:MM:SS.ssssss+00:00".
+    crate::time::parse_rfc3339_ms(s).or_else(|| crate::time::parse_offset_datetime_ms(s))
 }
 
 fn optional_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -682,15 +741,231 @@ mod tests {
             ("file:///C:/project.", false, false),
         ] {
             assert_eq!(
-                validated_file_url(uri, false).is_some(),
+                validated_file_path(uri, false).is_some(),
                 unix,
                 "Unix: {uri}"
             );
             assert_eq!(
-                validated_file_url(uri, true).is_some(),
+                validated_file_path(uri, true).is_some(),
                 windows,
                 "Windows: {uri}"
             );
+        }
+    }
+
+    #[test]
+    fn windows_conversion_builds_drive_and_unc_paths_on_any_host() {
+        for (uri, expected) in [
+            (
+                "file:///C:/Users/my%20project",
+                Some("C:\\Users\\my project"),
+            ),
+            ("file://localhost/c:/Users/", Some("c:\\Users\\")),
+            (
+                "file://server/share/my%20project",
+                Some("\\\\server\\share\\my project"),
+            ),
+            ("file://Server.Corp/share", Some("\\\\server.corp\\share")),
+            ("file://10.0.0.5/share", Some("\\\\10.0.0.5\\share")),
+            ("file://my_host/share", Some("\\\\my_host\\share")),
+            ("file://0xyz/share", Some("\\\\0xyz\\share")),
+            // Forms a URL parser would rewrite are rejected, not guessed.
+            ("file://127.1/share", None),
+            ("file://0x7f.0.0.1/share", None),
+            ("file://010.0.0.1/share", None),
+            ("file://1.2.3.4./share", None),
+            ("file://256.0.0.1/share", None),
+            ("file://xn--nxasmq6b/share", None),
+            ("file://h\u{f6}st/share", None),
+            // Invalid hosts.
+            ("file://host:445/share", None),
+            ("file://C|/share", None),
+            ("file://a^b/share", None),
+            ("file://a b/share", None),
+            // Device and relative UNC paths (`\\.\pipe\x`, `\\..\x`).
+            ("file://./pipe/x", None),
+            ("file://../x", None),
+            ("file://.../x", None),
+            ("file://.host/share", None),
+        ] {
+            assert_eq!(validated_file_path(uri, true).as_deref(), expected, "{uri}");
+        }
+        assert_eq!(
+            validated_file_path("file:///home/test/my%20project", false).as_deref(),
+            Some("/home/test/my project")
+        );
+        assert_eq!(
+            validated_file_path("FILE://LOCALHOST/tmp/a+b%2520", false).as_deref(),
+            Some("/tmp/a+b%20")
+        );
+    }
+
+    /// The validator that used the `url` crate, kept as a reference.
+    fn url_reference(uri: &str, windows: bool) -> Option<url::Url> {
+        if !uri.get(..7)?.eq_ignore_ascii_case("file://")
+            || uri.chars().any(|c| c.is_control() || c == '\\')
+            || uri.trim() != uri
+        {
+            return None;
+        }
+        let (authority, raw_path) = uri[7..].split_once('/')?;
+        if authority.contains(['%', ':', '@']) {
+            return None;
+        }
+        let raw_path = strict_percent_decode(raw_path)?;
+        if raw_path.starts_with('/')
+            || raw_path.as_bytes().get(1) == Some(&b'|')
+            || raw_path.split('/').any(|part| part == "." || part == "..")
+        {
+            return None;
+        }
+        let url = url::Url::parse(uri).ok()?;
+        if url.scheme() != "file"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || (!authority.is_empty()
+                && !authority.eq_ignore_ascii_case("localhost")
+                && url.host_str().is_none())
+        {
+            return None;
+        }
+        let decoded = strict_percent_decode(url.path())?;
+        if !decoded.starts_with('/') || decoded.starts_with("//") {
+            return None;
+        }
+        let has_drive = decoded
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
+            && decoded.as_bytes().get(2) == Some(&b':');
+        if windows {
+            let components = if url.host_str().is_some() {
+                if decoded == "/" || has_drive {
+                    return None;
+                }
+                &decoded[1..]
+            } else {
+                if !has_drive || decoded.as_bytes().get(3) != Some(&b'/') {
+                    return None;
+                }
+                &decoded[4..]
+            };
+            if components
+                .split('/')
+                .any(|part| !safe_windows_component(part))
+            {
+                return None;
+            }
+        } else if url.host_str().is_some() || has_drive {
+            return None;
+        }
+        Some(url)
+    }
+
+    #[test]
+    fn native_conversion_matches_the_url_crate_reference() {
+        let mut corpus: Vec<String> = [
+            "file:///home/test/my%20project",
+            "file:///home/test/my project/",
+            "FILE://LocalHost/tmp/x",
+            "file:///",
+            "file://localhost/",
+            "file:///tmp/%ED%95%9C/\u{d55c}/a+b%2520%23%3F",
+            "file:///tmp/\"<>`{}/x",
+            "file:///tmp/a;b=c,d!e$f&g'h(i)j*k~l",
+            "file:///tmp/%2e%2e/x",
+            "file:///tmp/.%2E/x",
+            "file:///tmp/x?",
+            "file:///tmp/x#",
+            "file:///tmp/a%2fb",
+            "file:///C:/Users/my%20project",
+            "file:///c:/",
+            "file:///C:",
+            "file:///C:x",
+            "file://localhost/C:/Users/",
+            "file:///C|/x",
+            "file:///C%7C/x",
+            "file:///C%3A/x",
+            "file:///c%3a/x/",
+            "file://C|/x",
+            "file://C:/x",
+            "file://server/share",
+            "file://server/share/",
+            "file://Server.Corp/share/x",
+            "file://10.0.0.5/share",
+            "file://255.255.255.255/s",
+            "file://0.0.0.0/s",
+            "file://-host-/s",
+            "file://bad..host/s",
+            "file://host./s",
+            "file://localhost./s",
+            "file://a_b!c$d&e'f(g)h*i+j,k;l=m~n/s",
+            "file://0xyz/s",
+            "file://a^b/s",
+            "file://a|b/s",
+            "file://a<b/s",
+            "file://[::1]/s",
+            "file://[v1]/s",
+            "file://server/C:/x",
+            "file://server/",
+            "file://server",
+            "file:///C:/CON/x",
+            "file:///C:/a./x",
+            "file:///C:/a /x",
+            "file:///C:/a%3Ab",
+            "file:///C:/a%22b",
+        ]
+        .iter()
+        .map(|uri| (*uri).to_string())
+        .collect();
+        corpus.extend(
+            [
+                "https://example.com/project",
+                "file://relative",
+                "file:relative",
+                "file:///tmp/%",
+                "file:///tmp/%FF",
+                "file:///tmp/a\\b",
+                "file:///tmp/../outside",
+                "file:///tmp/./project",
+                "file:///tmp/project?query",
+                "file:///tmp/project#fragment",
+                "file://user@localhost/tmp/project",
+                "file://localhost:80/tmp/project",
+                "file://%6cocalhost/tmp/project",
+                " file:///tmp/x",
+            ]
+            .map(String::from),
+        );
+        for uri in &corpus {
+            for windows in [false, true] {
+                assert_eq!(
+                    validated_file_path(uri, windows).is_some(),
+                    url_reference(uri, windows).is_some(),
+                    "windows={windows}: {uri:?}"
+                );
+            }
+            let native = url_reference(uri, cfg!(windows))
+                .and_then(|url| url.to_file_path().ok())
+                .filter(|path| path.is_absolute())
+                .and_then(|path| path.into_os_string().into_string().ok());
+            assert_eq!(native_workspace_path(uri), native, "{uri:?}");
+        }
+        // Hosts the parser rewrites, and dot-led hosts that would become
+        // device or relative UNC paths, are the only intended differences.
+        for uri in [
+            "file://127.1/s",
+            "file://0x7f.0.0.1/s",
+            "file://010.0.0.1/s",
+            "file://1.2.3.4./s",
+            "file://xn--nxasmq6b/s",
+            "file://h\u{f6}st/s",
+            "file://./pipe/x",
+            "file://../x",
+            "file://.host/s",
+        ] {
+            assert!(url_reference(uri, true).is_some(), "{uri:?}");
+            assert!(validated_file_path(uri, true).is_none(), "{uri:?}");
         }
     }
 
@@ -991,6 +1266,26 @@ mod tests {
         assert_eq!(transcript.prompt.as_deref(), Some("first prompt"));
         assert_eq!(transcript.timestamp, parse_timestamp(LATEST));
         assert_eq!(scan_from(&fixture.0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn transcript_prompt_skips_commands_and_injected_context() {
+        let bytes = record("USER_INPUT", "/model", FIRST)
+            + &record(
+                "USER_INPUT",
+                "<ADDITIONAL_METADATA>cursor</ADDITIONAL_METADATA>",
+                FIRST,
+            )
+            + &record("USER_INPUT", "real ask", LATEST);
+        let result =
+            read_transcript_windows(&mut Cursor::new(bytes.as_bytes()), bytes.len() as u64, 0)
+                .unwrap();
+        assert_eq!(result.prompt.as_deref(), Some("real ask"));
+        let bytes = record("USER_INPUT", "/compact", FIRST);
+        let result =
+            read_transcript_windows(&mut Cursor::new(bytes.as_bytes()), bytes.len() as u64, 0)
+                .unwrap();
+        assert_eq!(result.prompt.as_deref(), Some("/compact"));
     }
 
     #[test]

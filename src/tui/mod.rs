@@ -7,12 +7,14 @@ use unicode_width::UnicodeWidthStr;
 use crate::action;
 use crate::cache::ScanResult;
 use crate::config::installed_agents;
-use crate::fuzzy::FuzzyMatcher;
+use crate::fuzzy::{self, FuzzyMatcher, SearchScope};
 use crate::model::{Action, Agent, Session, SessionIdentity, SortMode, compare_sessions};
 use crate::text::{self, truncate_flat as truncate_str};
 
 mod inspect;
 pub(crate) mod palette;
+#[cfg(test)]
+mod perf_tests;
 mod presentation;
 use palette::Palette;
 
@@ -99,11 +101,49 @@ pub struct NewSessionOption {
     pub command_suffix: &'static str,
 }
 
+/// Everything besides the query that decides which sessions a search scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchKey {
+    agent_filter: Option<Agent>,
+    include_non_interactive: bool,
+    scope: SearchScope,
+}
+
+/// Queries whose matches a search keeps; see [`SearchState::history`].
+const SEARCH_HISTORY: usize = 8;
+
+/// The running fuzzy search, kept so that typing only rescans the previous
+/// matches, Backspace reuses them, and highlights are computed only for rows
+/// that are drawn.
+#[derive(Default)]
+struct SearchState {
+    /// `None` until a search runs, and again whenever `sessions` changes.
+    key: Option<SearchKey>,
+    /// Matches (best first, before `max_sessions`) for the current query and
+    /// the shorter queries typed on the way to it, shortest first. Typing
+    /// more scores only the last entry's sessions; Backspace reuses an entry.
+    history: Vec<(String, Vec<usize>)>,
+    pattern: Option<nucleo_matcher::pattern::Pattern>,
+    /// Highlight positions of the rows drawn recently, by session index.
+    highlights: HashMap<usize, Vec<u32>>,
+}
+
+impl SearchState {
+    fn clear(&mut self) {
+        self.history.clear();
+        self.pattern = None;
+        self.highlights.clear();
+    }
+}
+
 pub struct App {
     pub sessions: Vec<Session>,
     session_index: HashMap<SessionIdentity, usize>,
+    /// Display width of each session's sanitized project name, by session
+    /// index, so the name column is sized without re-measuring every row.
+    project_widths: Vec<usize>,
     pub filtered_indices: Vec<usize>,
-    pub match_positions: Vec<Vec<u32>>,
+    search: SearchState,
     pub selected: usize,
     pub query: String,
     pub mode: Mode,
@@ -183,6 +223,9 @@ pub struct App {
     /// workers are filtered so they cannot resurrect a deleted row.
     deleted_tombstones: HashMap<Agent, HashSet<String>>,
     fuzzy: FuzzyMatcher,
+    /// Sessions the list can show at all: interactive ones, or every one with
+    /// `include_non_interactive`. Counts and the provider cycle use this.
+    listable_count: usize,
 }
 
 impl App {
@@ -200,7 +243,9 @@ impl App {
     ) -> Self {
         let mut agent_counts: HashMap<Agent, usize> = HashMap::new();
         for s in &sessions {
-            *agent_counts.entry(s.agent).or_insert(0) += 1;
+            if settings.include_non_interactive || s.interactive {
+                *agent_counts.entry(s.agent).or_insert(0) += 1;
+            }
         }
         let mut sorted_agents = installed_agents();
         sorted_agents.sort_by(|a, b| {
@@ -218,13 +263,6 @@ impl App {
             });
         }
 
-        let session_index = sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| (session.identity(), index))
-            .collect();
-        let filtered_indices: Vec<usize> = (0..sessions.len()).collect();
-        let match_positions: Vec<Vec<u32>> = vec![Vec::new(); sessions.len()];
         let query = initial_query.unwrap_or_default();
         let search_textarea = {
             let mut ta = slt::TextareaState::new();
@@ -237,9 +275,10 @@ impl App {
         let show_recap = settings.show_recap;
         let mut app = Self {
             sessions,
-            session_index,
-            filtered_indices,
-            match_positions,
+            session_index: HashMap::new(),
+            project_widths: Vec::new(),
+            filtered_indices: Vec::new(),
+            search: SearchState::default(),
             selected: 0,
             query,
             mode: Mode::Browse,
@@ -286,10 +325,11 @@ impl App {
             scan_fingerprints: HashMap::new(),
             deleted_tombstones: HashMap::new(),
             fuzzy: FuzzyMatcher::new(),
+            listable_count: 0,
         };
-        if !app.query.is_empty() {
-            app.update_filter();
-        }
+        app.rebuild_session_index();
+        app.recount_agents();
+        app.update_filter();
         app
     }
 
@@ -335,39 +375,87 @@ impl App {
         }
     }
 
-    pub fn update_filter(&mut self) {
-        let agent_filtered: Vec<usize> = self
-            .sessions
+    /// Whether the list may show `session` at all, before agent and query filters.
+    fn listable(&self, session: &Session) -> bool {
+        self.settings.include_non_interactive || session.interactive
+    }
+
+    fn search_scope(&self) -> SearchScope {
+        SearchScope {
+            max_summaries: self.summary_search_count,
+            include_summaries: self.include_summaries,
+        }
+    }
+
+    /// Sessions the agent filter and listing rules admit, in list order.
+    fn candidates(&self) -> Vec<usize> {
+        self.sessions
             .iter()
             .enumerate()
             .filter(|(_, session)| {
-                (self.settings.include_non_interactive || session.interactive)
+                self.listable(session)
                     && self.agent_filter.is_none_or(|agent| session.agent == agent)
             })
-            .map(|(i, _)| i)
-            .collect();
+            .map(|(index, _)| index)
+            .collect()
+    }
 
+    pub fn update_filter(&mut self) {
         if self.query.is_empty() {
-            self.match_positions = vec![Vec::new(); agent_filtered.len()];
-            self.filtered_indices = agent_filtered;
+            self.search.clear();
+            self.filtered_indices = self.candidates();
         } else {
-            // No-clone fuzzy search: fuzzy::filter iterates `sessions` via the
-            // provided indices slice so we don't need to materialize a subset.
-            let results = self.fuzzy.filter(
-                &self.sessions,
-                &agent_filtered,
-                &self.query,
-                self.summary_search_count,
-                self.include_summaries,
-            );
-
-            self.filtered_indices = results.iter().map(|r| agent_filtered[r.index]).collect();
-            self.match_positions = results.into_iter().map(|r| r.positions).collect();
+            let key = SearchKey {
+                agent_filter: self.agent_filter,
+                include_non_interactive: self.settings.include_non_interactive,
+                scope: self.search_scope(),
+            };
+            if self.search.key != Some(key) {
+                self.search.clear();
+                self.search.key = Some(key);
+            }
+            // Keep the entries for this query and the queries it extends.
+            let query = &self.query;
+            self.search
+                .history
+                .retain(|(previous, _)| previous == query || fuzzy::narrows(previous, query));
+            let pattern = fuzzy::compile(&self.query);
+            if self
+                .search
+                .history
+                .last()
+                .is_none_or(|(previous, _)| *previous != self.query)
+            {
+                // A longer query can only drop matches, so only the previous
+                // matches need scoring. Scores are recomputed either way.
+                let ranked = match self.search.history.last() {
+                    Some((_, previous)) => {
+                        self.fuzzy
+                            .rank(&self.sessions, previous, &pattern, key.scope)
+                    }
+                    None => {
+                        let candidates = self.candidates();
+                        self.fuzzy
+                            .rank(&self.sessions, &candidates, &pattern, key.scope)
+                    }
+                };
+                if self.search.history.len() >= SEARCH_HISTORY {
+                    self.search.history.remove(0);
+                }
+                self.search.history.push((
+                    self.query.clone(),
+                    ranked.into_iter().map(|(index, _)| index).collect(),
+                ));
+            }
+            self.search.pattern = Some(pattern);
+            self.search.highlights.clear();
+            if let Some((_, matches)) = self.search.history.last() {
+                self.filtered_indices.clone_from(matches);
+            }
         }
 
         if let Some(max) = self.settings.max_sessions {
             self.filtered_indices.truncate(max);
-            self.match_positions.truncate(max);
         }
 
         if self.filtered_indices.is_empty() {
@@ -376,17 +464,48 @@ impl App {
             self.selected = self.filtered_indices.len() - 1;
         }
 
-        // Recompute the cached project-name column width for the new filter set.
+        // Size the project-name column for the whole result, not just the
+        // rows on screen, so it does not shift while scrolling.
         let name_col_width = self
             .filtered_indices
             .iter()
-            .map(|&i| text::width(&text::sanitize_terminal(&self.sessions[i].project_name)))
+            .map(|&i| self.project_widths[i])
             .max()
             .unwrap_or(0)
             .min(30); // cap at 30 chars to leave room for summary
         self.name_col_width_cache = Some(name_col_width);
 
         self.adjust_scroll();
+    }
+
+    /// Highlight positions for the rows the list draws this frame. Computed on
+    /// demand: a search ranks by score alone, and positions cost more.
+    fn prepare_highlights(&mut self) {
+        let Some(pattern) = &self.search.pattern else {
+            return;
+        };
+        let end = (self.scroll_offset + self.viewport_height).min(self.filtered_indices.len());
+        let visible = &self.filtered_indices[self.scroll_offset.min(end)..end];
+        let scope = self.search_scope();
+        // Keep a few screens of rows, so scrolling back does not recompute.
+        if self.search.highlights.len() > visible.len().max(16) * 4 {
+            self.search
+                .highlights
+                .retain(|index, _| visible.contains(index));
+        }
+        for &index in visible {
+            if !self.search.highlights.contains_key(&index) {
+                let positions = self.fuzzy.positions(&self.sessions[index], pattern, scope);
+                self.search.highlights.insert(index, positions);
+            }
+        }
+    }
+
+    fn highlights(&self, session_index: usize) -> Option<&[u32]> {
+        self.search
+            .highlights
+            .get(&session_index)
+            .map(Vec::as_slice)
     }
 
     pub fn selected_session(&self) -> Option<&Session> {
@@ -445,10 +564,18 @@ impl App {
     /// and failed deletes both make an adjust-by-delta count drift away from
     /// the list it labels.
     fn recount_agents(&mut self) {
-        self.agent_counts.clear();
-        for session in &self.sessions {
-            *self.agent_counts.entry(session.agent).or_insert(0) += 1;
+        let mut counts = HashMap::new();
+        let mut total = 0;
+        for session in self
+            .sessions
+            .iter()
+            .filter(|session| self.listable(session))
+        {
+            *counts.entry(session.agent).or_insert(0) += 1;
+            total += 1;
         }
+        self.agent_counts = counts;
+        self.listable_count = total;
     }
 
     pub fn cycle_summary(&mut self, forward: bool) {
@@ -524,56 +651,43 @@ impl App {
     }
 
     pub fn build_groups(&mut self) {
-        let mut map: std::collections::BTreeMap<String, Vec<SessionIdentity>> =
+        // Group by path (ordered by path, which breaks timestamp ties), noting
+        // each group's newest session as it is filled.
+        let mut map: std::collections::BTreeMap<&str, (i64, Vec<SessionIdentity>)> =
             std::collections::BTreeMap::new();
         for &idx in &self.filtered_indices {
             let s = &self.sessions[idx];
-            map.entry(s.project_path.clone())
-                .or_default()
-                .push(s.identity());
+            let (latest, sessions) = map
+                .entry(s.project_path.as_str())
+                .or_insert_with(|| (i64::MIN, Vec::new()));
+            *latest = (*latest).max(s.timestamp);
+            sessions.push(s.identity());
         }
-        self.groups = map
+        let mut groups: Vec<(i64, ProjectGroup)> = map
             .into_iter()
-            .map(|(path, sessions)| {
-                let name = std::path::Path::new(&path)
+            .map(|(path, (latest, sessions))| {
+                let name = std::path::Path::new(path)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                ProjectGroup {
-                    project_path: path,
-                    project_name: text::sanitize_terminal(&name),
-                    sessions,
-                }
+                    .unwrap_or("unknown");
+                (
+                    latest,
+                    ProjectGroup {
+                        project_path: path.to_string(),
+                        project_name: text::sanitize_terminal(name),
+                        sessions,
+                    },
+                )
             })
             .collect();
-        // Sort groups: most recent session first. Use the MAX timestamp across
-        // each group's sessions, not `.first()` — `.first()` is only the newest
-        // when the list is in Time sort; in Name/Agent sort it is not, which
-        // ordered the groups incorrectly.
-        let session_index = &self.session_index;
-        let all_sessions = &self.sessions;
-        self.groups.sort_by(|a, b| {
-            let a_ts = a
-                .sessions
-                .iter()
-                .filter_map(|identity| session_index.get(identity))
-                .filter_map(|index| all_sessions.get(*index))
-                .map(|session| session.timestamp)
-                .max()
-                .unwrap_or(0);
-            let b_ts = b
-                .sessions
-                .iter()
-                .filter_map(|identity| session_index.get(identity))
-                .filter_map(|index| all_sessions.get(*index))
-                .map(|session| session.timestamp)
-                .max()
-                .unwrap_or(0);
-            b_ts.cmp(&a_ts)
-        });
+        // Most recent session first, by the newest session in each group, not
+        // `.first()`: that is only the newest in Time sort.
+        groups.sort_by_key(|(latest, _)| std::cmp::Reverse(*latest));
+        self.groups = groups.into_iter().map(|(_, group)| group).collect();
     }
 
+    /// Re-derive everything keyed by position in `sessions`. Every change to
+    /// `sessions` (sort, merge, delete) must call this.
     fn rebuild_session_index(&mut self) {
         self.session_index = self
             .sessions
@@ -581,6 +695,14 @@ impl App {
             .enumerate()
             .map(|(index, session)| (session.identity(), index))
             .collect();
+        self.project_widths = self
+            .sessions
+            .iter()
+            .map(|session| text::width(&text::sanitize_terminal(&session.project_name)))
+            .collect();
+        // Session indices in the last search are stale now.
+        self.search.clear();
+        self.search.key = None;
     }
 
     fn session_by_identity(&self, identity: &SessionIdentity) -> Option<&Session> {
@@ -666,6 +788,49 @@ impl App {
             }
         }
         None
+    }
+
+    /// Row index of the header of group `group_index`.
+    fn grouped_header_row(&self, group_index: usize) -> usize {
+        self.groups
+            .iter()
+            .take(group_index)
+            .map(|group| {
+                1 + if self.group_expanded.contains(&group.project_path) {
+                    group.sessions.len()
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    fn set_group_expanded(&mut self, group_index: usize, expanded: bool) {
+        let Some(group) = self.groups.get(group_index) else {
+            return;
+        };
+        if expanded {
+            self.group_expanded.insert(group.project_path.clone());
+        } else {
+            self.group_expanded.remove(&group.project_path);
+        }
+    }
+
+    /// Point the browse cursor and the action target at a grouped session.
+    fn select_grouped_session(&mut self, group_index: usize, child_index: usize) -> bool {
+        let Some(identity) = self
+            .groups
+            .get(group_index)
+            .and_then(|group| group.sessions.get(child_index))
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(position) = self.filtered_position_for_identity(&identity) else {
+            return false;
+        };
+        self.selected = position;
+        self.capture_active_session()
     }
 
     fn agents_with_sessions(&self) -> Vec<Agent> {
@@ -875,7 +1040,7 @@ fn render_frame(ui: &mut slt::Context, app: &mut App, result: &mut Option<String
 fn render_frame_content(ui: &mut slt::Context, app: &mut App, result: &mut Option<String>) {
     let palette = app.palette;
     if ui.width() < 20 || ui.height() < 8 {
-        if ui.consume_key_code(slt::KeyCode::Esc) {
+        if take_code(ui, slt::KeyCode::Esc) > 0 {
             ui.quit();
         }
         let width = ui.width() as usize;
@@ -891,7 +1056,7 @@ fn render_frame_content(ui: &mut slt::Context, app: &mut App, result: &mut Optio
         });
         return;
     }
-    if app.mode != Mode::Help && ui.consume_key_code(slt::KeyCode::F(1)) {
+    if app.mode != Mode::Help && take_code(ui, slt::KeyCode::F(1)) > 0 {
         app.help_return_mode = app.mode;
         app.help_settings = false;
         app.help_scroll = 0;
@@ -924,19 +1089,233 @@ fn is_pinned_in(pins: &[String], session: &Session) -> bool {
     })
 }
 
-fn consume_control(ui: &mut slt::Context, character: char) -> bool {
-    let indices: Vec<_> = ui
+/// Consume and count this frame's unconsumed key presses that `matches` selects.
+///
+/// SLT's shortcut queries (`key_code`, `consume_key_code`, `key`, ...) skip
+/// the keys a focused text field edits with, and the owner is taken from the
+/// previous frame. The search field is a one-row `textarea`, which owns
+/// Enter, Up and Down, and on the first frame after Browse every other screen
+/// still sees it as the owner. agf decides per screen which keys are
+/// commands, so it reads presses below that filter.
+fn take_keys(ui: &mut slt::Context, matches: impl Fn(&slt::KeyEvent) -> bool) -> usize {
+    let indices: Vec<usize> = ui
         .key_presses_when(true)
-        .filter(|(_, key)| {
-            key.code == slt::KeyCode::Char(character)
-                && key.modifiers.contains(slt::KeyModifiers::CONTROL)
-        })
+        .filter(|(_, key)| matches(key))
         .map(|(index, _)| index)
         .collect();
     for &index in &indices {
         ui.consume_event(index);
     }
-    !indices.is_empty()
+    indices.len()
+}
+
+/// Presses of `code` without Ctrl (Shift and Alt are ignored).
+pub(crate) fn take_code(ui: &mut slt::Context, code: slt::KeyCode) -> usize {
+    take_keys(ui, |key| {
+        key.code == code && !key.modifiers.contains(slt::KeyModifiers::CONTROL)
+    })
+}
+
+/// Presses of Ctrl+`code`.
+fn take_ctrl_code(ui: &mut slt::Context, code: slt::KeyCode) -> usize {
+    take_keys(ui, |key| {
+        key.code == code && key.modifiers.contains(slt::KeyModifiers::CONTROL)
+    })
+}
+
+/// Presses of Ctrl+`character`.
+fn take_ctrl(ui: &mut slt::Context, character: char) -> usize {
+    take_ctrl_code(ui, slt::KeyCode::Char(character))
+}
+
+/// Presses of `character` without Ctrl, Alt or Super (Shift is ignored).
+pub(crate) fn take_char(ui: &mut slt::Context, character: char) -> usize {
+    take_keys(ui, |key| key.is_char(character))
+}
+
+/// Enter or Right: choose the selected menu entry.
+fn take_select(ui: &mut slt::Context) -> bool {
+    take_keys(ui, |key| key.code == slt::KeyCode::Enter) + take_code(ui, slt::KeyCode::Right) > 0
+}
+
+/// Esc, Left or Backspace: leave a screen that has no text field.
+fn take_back(ui: &mut slt::Context) -> bool {
+    take_code(ui, slt::KeyCode::Esc)
+        + take_code(ui, slt::KeyCode::Left)
+        + take_code(ui, slt::KeyCode::Backspace)
+        > 0
+}
+
+/// The first digit key `1`..=`count` (at most 9) pressed, as a zero-based index.
+fn take_digit(ui: &mut slt::Context, count: usize) -> Option<usize> {
+    let (index, choice) = ui.key_presses_when(true).find_map(|(index, key)| {
+        ('1'..='9')
+            .take(count.min(9))
+            .position(|digit| key.is_char(digit))
+            .map(|choice| (index, choice))
+    })?;
+    ui.consume_event(index);
+    Some(choice)
+}
+
+/// One cursor movement key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+}
+
+/// Cursor movement requested this frame, in arrival order: the repeats of a
+/// held key, or keys typed during a slow frame, can arrive in one input batch,
+/// and `Down, Down, Home` must end on the first row.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Motion {
+    steps: Vec<Step>,
+}
+
+fn plain(key: &slt::KeyEvent, code: slt::KeyCode) -> bool {
+    key.code == code && !key.modifiers.contains(slt::KeyModifiers::CONTROL)
+}
+
+fn ctrl(key: &slt::KeyEvent, code: slt::KeyCode) -> bool {
+    key.code == code && key.modifiers.contains(slt::KeyModifiers::CONTROL)
+}
+
+/// Up/Down, Ctrl+P/K and Ctrl+N/J.
+fn line_step(key: &slt::KeyEvent) -> Option<Step> {
+    use slt::KeyCode::{Char, Down, Up};
+    if plain(key, Up) || ctrl(key, Char('p')) || ctrl(key, Char('k')) {
+        Some(Step::Up)
+    } else if plain(key, Down) || ctrl(key, Char('n')) || ctrl(key, Char('j')) {
+        Some(Step::Down)
+    } else {
+        None
+    }
+}
+
+/// PgUp/PgDn and Ctrl+Home/End; plain Home/End too when `plain_home_end`.
+fn page_step(key: &slt::KeyEvent, plain_home_end: bool) -> Option<Step> {
+    use slt::KeyCode::{End, Home, PageDown, PageUp};
+    if plain(key, PageUp) {
+        Some(Step::PageUp)
+    } else if plain(key, PageDown) {
+        Some(Step::PageDown)
+    } else if ctrl(key, Home) || (plain_home_end && plain(key, Home)) {
+        Some(Step::First)
+    } else if ctrl(key, End) || (plain_home_end && plain(key, End)) {
+        Some(Step::Last)
+    } else {
+        None
+    }
+}
+
+impl Motion {
+    /// Consume the key presses `classify` maps to a step, keeping their order.
+    fn take(ui: &mut slt::Context, classify: impl Fn(&slt::KeyEvent) -> Option<Step>) -> Self {
+        let taken: Vec<(usize, Step)> = ui
+            .key_presses_when(true)
+            .filter_map(|(index, key)| classify(key).map(|step| (index, step)))
+            .collect();
+        for &(index, _) in &taken {
+            ui.consume_event(index);
+        }
+        Self {
+            steps: taken.into_iter().map(|(_, step)| step).collect(),
+        }
+    }
+
+    /// Up/Down, Ctrl+P/K and Ctrl+N/J, PgUp/PgDn and Ctrl+Home/End. Plain
+    /// Home/End also jump unless a text field uses them for its caret.
+    pub(crate) fn read(ui: &mut slt::Context, plain_home_end: bool) -> Self {
+        Self::take(ui, |key| {
+            line_step(key).or_else(|| page_step(key, plain_home_end))
+        })
+    }
+
+    /// [`Motion::read`] plus the menu keys: Tab/Shift+Tab and plain `j`/`k`.
+    fn read_menu(ui: &mut slt::Context) -> Self {
+        Self::take(ui, |key| {
+            line_step(key).or_else(|| page_step(key, true)).or_else(|| {
+                if plain(key, slt::KeyCode::BackTab) || key.is_char('k') {
+                    Some(Step::Up)
+                } else if plain(key, slt::KeyCode::Tab) || key.is_char('j') {
+                    Some(Step::Down)
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// Single steps only: Up/Down, Ctrl+P/K and Ctrl+N/J.
+    pub(crate) fn read_lines(ui: &mut slt::Context) -> Self {
+        Self::take(ui, line_step)
+    }
+
+    /// Page keys only: PgUp/PgDn and Home/End with or without Ctrl.
+    pub(crate) fn read_pages(ui: &mut slt::Context) -> Self {
+        Self::take(ui, |key| page_step(key, true))
+    }
+
+    /// Add one step per mouse-wheel notch, after the keys.
+    pub(crate) fn with_wheel(mut self, ui: &slt::Context) -> Self {
+        if ui.scroll_up() {
+            self.steps.push(Step::Up);
+        }
+        if ui.scroll_down() {
+            self.steps.push(Step::Down);
+        }
+        self
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub(crate) fn contains(&self, step: Step) -> bool {
+        self.steps.contains(&step)
+    }
+
+    /// Move a list cursor over `len` rows, stopping at both ends.
+    pub(crate) fn clamp(&self, current: usize, len: usize, page: usize) -> usize {
+        let Some(last) = len.checked_sub(1) else {
+            return 0;
+        };
+        let page = page.max(1);
+        self.steps
+            .iter()
+            .fold(current.min(last), |position, step| match step {
+                Step::Up => position.saturating_sub(1),
+                Step::Down => position.saturating_add(1).min(last),
+                Step::PageUp => position.saturating_sub(page),
+                Step::PageDown => position.saturating_add(page).min(last),
+                Step::First => 0,
+                Step::Last => last,
+            })
+    }
+
+    /// Move a menu cursor: single steps wrap around, pages and Home/End stop
+    /// at the ends.
+    fn wrap(&self, current: usize, len: usize, page: usize) -> usize {
+        let Some(last) = len.checked_sub(1) else {
+            return 0;
+        };
+        let page = page.max(1);
+        self.steps
+            .iter()
+            .fold(current.min(last), |position, step| match step {
+                Step::Up => position.checked_sub(1).unwrap_or(last),
+                Step::Down => (position + 1) % len,
+                Step::PageUp => position.saturating_sub(page),
+                Step::PageDown => position.saturating_add(page).min(last),
+                Step::First => 0,
+                Step::Last => last,
+            })
+    }
 }
 
 fn ui_browse(ui: &mut slt::Context, app: &mut App) {
@@ -944,7 +1323,7 @@ fn ui_browse(ui: &mut slt::Context, app: &mut App) {
     // Browse is the first input consumer. Preserve text before an action key,
     // but never apply trailing text after the user has left the search field.
     let event_count = ui.raw_events().count();
-    if ui.consume_key_code(slt::KeyCode::Esc) {
+    if take_code(ui, slt::KeyCode::Esc) > 0 {
         ui.quit();
         return;
     }
@@ -959,25 +1338,20 @@ fn ui_browse(ui: &mut slt::Context, app: &mut App) {
             ui.consume_event(after);
         }
     }
-    let enter = ui.consume_key_code(slt::KeyCode::Enter);
-    let up = ui.consume_key_code(slt::KeyCode::Up);
-    let down = ui.consume_key_code(slt::KeyCode::Down);
-    let tab = ui.consume_key_code(slt::KeyCode::Tab);
-    let backtab = ui.consume_key_code(slt::KeyCode::BackTab);
-    let scope = ui.consume_key_code(slt::KeyCode::F(2));
-    let summary_prev = ui.consume_key_code(slt::KeyCode::F(3));
-    let summary_next = ui.consume_key_code(slt::KeyCode::F(4));
-    let ctrl_p = consume_control(ui, 'p');
-    let ctrl_k = consume_control(ui, 'k');
-    let ctrl_n = consume_control(ui, 'n');
-    let ctrl_j = consume_control(ui, 'j');
-    let sort = consume_control(ui, 's');
-    let bulk = consume_control(ui, 'd');
-    let clear = consume_control(ui, 'u');
-    let details = consume_control(ui, 'l');
-    let grouped = consume_control(ui, 'g');
-    let wheel_up = ui.scroll_up();
-    let wheel_down = ui.scroll_down();
+    // Everything below is taken before the search field renders. Home/End and
+    // Left/Right stay with the field's caret; Ctrl+Home/End jump instead.
+    let enter = take_keys(ui, |key| key.code == slt::KeyCode::Enter) > 0;
+    let motion = Motion::read(ui, false).with_wheel(ui);
+    let tab = take_code(ui, slt::KeyCode::Tab);
+    let backtab = take_code(ui, slt::KeyCode::BackTab);
+    let scope = take_code(ui, slt::KeyCode::F(2)) > 0;
+    let summary_prev = take_code(ui, slt::KeyCode::F(3)) > 0;
+    let summary_next = take_code(ui, slt::KeyCode::F(4)) > 0;
+    let sort = take_ctrl(ui, 's') > 0;
+    let bulk = take_ctrl(ui, 'd') > 0;
+    let clear = take_ctrl(ui, 'u') > 0;
+    let details = take_ctrl(ui, 'l') > 0;
+    let grouped = take_ctrl(ui, 'g') > 0;
     let mouse_target = ui
         .mouse_down()
         .filter(|(x, _)| *x < ui.width())
@@ -992,10 +1366,10 @@ fn ui_browse(ui: &mut slt::Context, app: &mut App) {
         .and_then(|index| app.filtered_indices.get(index))
         .map(|&index| app.sessions[index].identity());
 
-    if tab {
+    for _ in 0..tab {
         app.cycle_agent_filter(true);
     }
-    if backtab {
+    for _ in 0..backtab {
         app.cycle_agent_filter(false);
     }
     if scope {
@@ -1021,7 +1395,7 @@ fn ui_browse(ui: &mut slt::Context, app: &mut App) {
                     agent.to_string(),
                     app.agent_counts.get(&agent).copied().unwrap_or(0),
                 ),
-                None => ("All".to_string(), app.sessions.len()),
+                None => ("All".to_string(), app.listable_count),
             };
             let badge = text::truncate(
                 &format!("{name} ({count})"),
@@ -1063,13 +1437,12 @@ fn ui_browse(ui: &mut slt::Context, app: &mut App) {
             app.notice = None;
             app.restart_search();
         }
-        if (up || ctrl_p || ctrl_k || wheel_up) && app.selected > 0 {
-            app.selected -= 1;
-            app.adjust_scroll();
-        }
-        if (down || ctrl_n || ctrl_j || wheel_down) && app.selected + 1 < app.filtered_indices.len()
-        {
-            app.selected += 1;
+        if !motion.is_empty() {
+            app.selected = motion.clamp(
+                app.selected,
+                app.filtered_indices.len(),
+                app.viewport_height.saturating_sub(1),
+            );
             app.adjust_scroll();
         }
         if sort {
@@ -1108,7 +1481,8 @@ fn ui_browse(ui: &mut slt::Context, app: &mut App) {
             app.mode = Mode::GroupedBrowse;
         }
 
-        let _ = ui.separator_colored(palette.border);
+        app.prepare_highlights();
+        let _ = ui.separator().color(palette.border);
         let _ = ui
             .container()
             .h(app.viewport_height as u32)
@@ -1152,7 +1526,7 @@ fn ui_browse(ui: &mut slt::Context, app: &mut App) {
             );
             ui.styled(message, slt::Style::new().fg(color).bg(palette.background));
         });
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui.separator().color(palette.border);
         render_footer(
             ui,
             &[
@@ -1208,7 +1582,7 @@ fn browse_empty_state(app: &App) -> (String, String) {
 
 fn browse_status_parts(app: &App) -> (String, String, slt::Color) {
     let palette = app.palette;
-    let count = format!("{}/{}", app.filtered_indices.len(), app.sessions.len());
+    let count = format!("{}/{}", app.filtered_indices.len(), app.listable_count);
     let scope = if app.include_summaries {
         "All text"
     } else {
@@ -1296,85 +1670,54 @@ fn browse_click_index(
 
 fn ui_grouped_browse(ui: &mut slt::Context, app: &mut App) {
     let palette = app.palette;
-    let esc = ui.consume_key_code(slt::KeyCode::Esc);
-    let enter = ui.consume_key_code(slt::KeyCode::Enter);
-    let up = ui.consume_key_code(slt::KeyCode::Up);
-    let down = ui.consume_key_code(slt::KeyCode::Down);
-    let space = ui.consume_key(' ');
-    let ctrl_up =
-        ui.key_mod('p', slt::KeyModifiers::CONTROL) || ui.key_mod('k', slt::KeyModifiers::CONTROL);
-    let ctrl_down =
-        ui.key_mod('n', slt::KeyModifiers::CONTROL) || ui.key_mod('j', slt::KeyModifiers::CONTROL);
-    let ctrl_left = ui.key_mod('h', slt::KeyModifiers::CONTROL);
-    let ctrl_right = ui.key_mod('l', slt::KeyModifiers::CONTROL);
-    let ctrl_group = ui.key_mod('g', slt::KeyModifiers::CONTROL);
-    if ctrl_up {
-        ui.consume_key('p');
-        ui.consume_key('k');
-    }
-    if ctrl_down {
-        ui.consume_key('n');
-        ui.consume_key('j');
-    }
-    if ctrl_left {
-        ui.consume_key('h');
-    }
-    if ctrl_right {
-        ui.consume_key('l');
-    }
-    if ctrl_group {
-        ui.consume_key('g');
-    }
-
-    if esc || ctrl_group {
+    if take_code(ui, slt::KeyCode::Esc) + take_ctrl(ui, 'g') > 0 {
         app.mode = Mode::Browse;
         return;
     }
-    if ctrl_right && let Some((gi, Some(ci))) = app.grouped_row_at(app.grouped_selected) {
-        let identity = app.groups[gi].sessions[ci].clone();
-        if let Some(vi) = app.filtered_position_for_identity(&identity) {
-            app.selected = vi;
-            if app.capture_active_session() {
-                app.preview_scroll = 0;
-                app.mode = Mode::Preview;
-            }
-            return;
-        }
-    }
-
-    let total_rows = app.grouped_row_count();
-    if (up || ctrl_up) && app.grouped_selected > 0 {
-        app.grouped_selected -= 1;
-    }
-    if (down || ctrl_down) && app.grouped_selected + 1 < total_rows {
-        app.grouped_selected += 1;
-    }
-
-    // Enter/Space on header: toggle expand. Enter on child: open action menu.
-    if (enter || space)
-        && let Some((gi, child)) = app.grouped_row_at(app.grouped_selected)
+    if take_ctrl(ui, 'l') > 0
+        && let Some((group, Some(child))) = app.grouped_row_at(app.grouped_selected)
+        && app.select_grouped_session(group, child)
     {
-        match child {
-            None => {
-                let path = app.groups[gi].project_path.clone();
-                if app.group_expanded.contains(&path) {
-                    app.group_expanded.remove(&path);
-                } else {
-                    app.group_expanded.insert(path);
-                }
-            }
-            Some(ci) => {
-                let identity = app.groups[gi].sessions[ci].clone();
-                if let Some(vi) = app.filtered_position_for_identity(&identity) {
-                    app.selected = vi;
-                    app.action_index = 0;
-                    if app.capture_active_session() {
-                        app.mode = Mode::ActionSelect;
-                    }
-                }
+        app.preview_scroll = 0;
+        app.mode = Mode::Preview;
+        return;
+    }
+
+    let motion = Motion::read(ui, true).with_wheel(ui);
+    if !motion.is_empty() {
+        app.grouped_selected = motion.clamp(
+            app.grouped_selected,
+            app.grouped_row_count(),
+            app.viewport_height.saturating_sub(1),
+        );
+    }
+
+    // Tree keys: Right opens a group, then steps into it; Left closes the
+    // group, or steps out of a session to its group's row.
+    let right = take_code(ui, slt::KeyCode::Right) > 0;
+    let left = take_code(ui, slt::KeyCode::Left) > 0;
+    let toggle = take_keys(ui, |key| key.code == slt::KeyCode::Enter) + take_char(ui, ' ') > 0;
+    match app.grouped_row_at(app.grouped_selected) {
+        Some((group, None)) => {
+            let expanded = app.group_expanded.contains(&app.groups[group].project_path);
+            if toggle || (right && !expanded) || (left && expanded) {
+                app.set_group_expanded(group, !expanded);
+            } else if right && !app.groups[group].sessions.is_empty() {
+                app.grouped_selected += 1;
             }
         }
+        Some((group, Some(child))) => {
+            if left {
+                app.grouped_selected = app.grouped_header_row(group);
+            } else if toggle && app.select_grouped_session(group, child) {
+                app.action_index = 0;
+                app.mode = Mode::ActionSelect;
+            }
+        }
+        None => {}
     }
+    let total_rows = app.grouped_row_count();
+    app.grouped_selected = app.grouped_selected.min(total_rows.saturating_sub(1));
 
     // Scroll
     let visible = app.viewport_height.max(1);
@@ -1402,7 +1745,13 @@ fn ui_grouped_browse(ui: &mut slt::Context, app: &mut App) {
             format!("Search: {}", text::sanitize_terminal(&app.query))
         }
     );
-    let child_selected = matches!(app.grouped_row_at(app.grouped_selected), Some((_, Some(_))));
+    let enter_label = match app.grouped_row_at(app.grouped_selected) {
+        Some((_, Some(_))) => "Actions",
+        Some((group, None)) if app.group_expanded.contains(&app.groups[group].project_path) => {
+            "Collapse"
+        }
+        _ => "Expand",
+    };
     let _ = ui.container().h(height).col(|ui| {
         presentation::header(
             ui,
@@ -1422,38 +1771,42 @@ fn ui_grouped_browse(ui: &mut slt::Context, app: &mut App) {
             let mut row_index = 0;
             for group in &app.groups {
                 let expanded = app.group_expanded.contains(&group.project_path);
-                if (app.grouped_scroll..end).contains(&row_index) {
-                    let bg = if row_index == app.grouped_selected {
+                if row_index >= end {
+                    break;
+                }
+                let rows = 1 + if expanded { group.sessions.len() } else { 0 };
+                if row_index + rows <= app.grouped_scroll {
+                    row_index += rows;
+                    continue;
+                }
+                if row_index >= app.grouped_scroll {
+                    let selected = row_index == app.grouped_selected;
+                    let bg = if selected {
                         palette.selection_bg
                     } else {
                         palette.background
                     };
                     let arrow = if expanded { "\u{25be}" } else { "\u{25b8}" };
-                    let marker = if row_index == app.grouped_selected {
-                        ">"
-                    } else {
-                        " "
-                    };
-                    let mut title = format!(
-                        "{marker}{arrow} {} ({})",
-                        group.project_name,
-                        group.sessions.len()
-                    );
-                    if width >= 80 {
-                        title.push_str(&format!("  {}", group.project_path));
-                    }
-                    let time = group
+                    let latest = group
                         .sessions
                         .iter()
                         .filter_map(|id| app.session_by_identity(id))
-                        .max_by_key(|session| session.timestamp)
-                        .map(Session::time_display)
-                        .unwrap_or_default();
+                        .max_by_key(|session| session.timestamp);
+                    let mut title =
+                        format!("{arrow} {} ({})", group.project_name, group.sessions.len());
+                    if width >= 80
+                        && let Some(session) = latest
+                    {
+                        title.push_str("  ");
+                        title.push_str(&session.display_path());
+                    }
+                    let time = latest.map(Session::time_display).unwrap_or_default();
                     render_edge_row(
                         ui,
+                        if selected { ">" } else { " " },
                         &title,
                         &time,
-                        palette.marker(row_index == app.grouped_selected),
+                        palette.marker(selected),
                         bg,
                     );
                 }
@@ -1500,12 +1853,12 @@ fn ui_grouped_browse(ui: &mut slt::Context, app: &mut App) {
                 }
             }
         });
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui.separator().color(palette.border);
         render_footer(
             ui,
             &[
                 ("Up/Down", "Move"),
-                ("Enter", if child_selected { "Actions" } else { "Expand" }),
+                ("Enter", enter_label),
                 ("Ctrl+L", "Details"),
                 ("Ctrl+G", "List"),
                 ("F1", "Help"),
@@ -1515,8 +1868,11 @@ fn ui_grouped_browse(ui: &mut slt::Context, app: &mut App) {
     });
 }
 
+/// A row with `marker` and `left` (already sanitized) on the left edge and
+/// `right` on the right edge.
 fn render_edge_row(
     ui: &mut slt::Context,
+    marker: &str,
     left: &str,
     right: &str,
     color: slt::Color,
@@ -1529,9 +1885,11 @@ fn render_edge_row(
     } else {
         String::new()
     };
-    let reserved = text::width(&right) + usize::from(!right.is_empty());
-    let left = text::fit(left, width.saturating_sub(reserved));
+    let reserved = text::width(&right) + usize::from(!right.is_empty()) + text::width(marker);
+    let room = width.saturating_sub(reserved);
+    let left = text::pad(&text::truncate(left, room), room);
     let _ = ui.container().h(1).row(|ui| {
+        ui.styled(marker, slt::Style::new().fg(color).bg(bg));
         ui.styled(left, slt::Style::new().fg(color).bg(bg));
         if !right.is_empty() {
             ui.styled(
@@ -1542,6 +1900,18 @@ fn render_edge_row(
             );
         }
     });
+}
+
+/// Width of the longest agent command name.
+fn cli_name_width() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        Agent::all()
+            .iter()
+            .map(|agent| text::width(agent.cli_name()))
+            .max()
+            .unwrap_or(0)
+    })
 }
 
 fn render_grouped_session(
@@ -1565,9 +1935,16 @@ fn render_grouped_session(
     };
     let left_width = width.saturating_sub(text::width(&time));
     let prefix = text::truncate(prefix, left_width);
-    let label = text::truncate(
+    // Where there is room, pad the agent to the longest name so the
+    // summaries line up.
+    let label_width = if width >= 60 {
+        cli_name_width()
+    } else {
+        text::width(session.agent.cli_name())
+    };
+    let label = text::fit(
         session.agent.cli_name(),
-        left_width.saturating_sub(text::width(&prefix)),
+        label_width.min(left_width.saturating_sub(text::width(&prefix))),
     );
     let remaining = left_width.saturating_sub(text::width(&prefix) + text::width(&label));
     let summary = text::pad(
@@ -1607,9 +1984,12 @@ fn available_actions(session: &Session) -> Vec<Action> {
         .collect()
 }
 
+/// Rows around a picker's items: the three-row header and the "n/m" position
+/// above, the rule and the footer below.
+const MENU_CHROME: u32 = 6;
+
 fn menu_range(count: usize, selected: usize, height: u32) -> std::ops::Range<usize> {
-    // Four header rows and three footer rows surround each picker.
-    let visible = (height as usize).saturating_sub(7);
+    let visible = (height as usize).saturating_sub(MENU_CHROME as usize);
     let start = selected
         .saturating_sub(visible.saturating_sub(1))
         .min(count.saturating_sub(visible));
@@ -1672,80 +2052,25 @@ fn ui_action_select(ui: &mut slt::Context, app: &mut App, result: &mut Option<St
     app.action_index = app.action_index.min(action_count.saturating_sub(1));
     let mouse_actions = menu_range(action_count, app.action_index, ui.height());
 
-    if ui.key_code(slt::KeyCode::Esc) {
+    if take_back(ui) {
         app.active_session = None;
         app.mode = Mode::Browse;
         return;
     }
-
-    if ui.consume_key_code(slt::KeyCode::BackTab)
-        || ui.key_code(slt::KeyCode::Up)
-        || ui.key_mod('p', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('k', slt::KeyModifiers::CONTROL)
-        || ui.key('k')
-    {
-        app.action_index = (app.action_index + action_count - 1) % action_count;
-    } else if ui.consume_key_code(slt::KeyCode::Tab)
-        || ui.key_code(slt::KeyCode::Down)
-        || ui.key_mod('n', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('j', slt::KeyModifiers::CONTROL)
-        || ui.key('j')
-    {
-        app.action_index = (app.action_index + 1) % action_count;
-    }
-
-    // Iterate the digit chars themselves: deriving them via `b'1' + i as u8`
-    // needs a lossy usize->u8 cast to say something the range already states.
-    for (i, key) in ('1'..='9').enumerate().take(action_count.min(9)) {
-        if ui.key(key) {
-            app.action_index = i;
-            // Number-key Resume should mirror the Enter flow: open the mode
-            // picker instead of dispatching Resume directly. Other actions
-            // dispatch immediately.
-            if actions[app.action_index] == Action::Resume {
-                if let Some(session) = app.action_session() {
-                    app.resume_mode_options = session.agent.resume_mode_options().to_vec();
-                    app.resume_mode_index = 0;
-                    app.mode = Mode::ResumeSelect;
-                }
-            } else {
-                dispatch_action(ui, app, actions[app.action_index], result);
-            }
-        }
-    }
+    let motion = Motion::read_menu(ui);
+    app.action_index = motion.wrap(app.action_index, action_count, mouse_actions.len());
 
     // Keyboard input may scroll this frame; a click still targets the painted rows.
-    if let Some((x, y)) = ui.mouse_down()
-        && x < ui.width()
-        && app.mode == Mode::ActionSelect
-    {
-        let y = y as usize;
-        if y >= 4 && y < 4 + mouse_actions.len() {
-            let clicked = mouse_actions.start + y - 4;
-            app.action_index = clicked;
-            if actions[app.action_index] == Action::Resume {
-                if let Some(session) = app.action_session() {
-                    app.resume_mode_options = session.agent.resume_mode_options().to_vec();
-                    app.resume_mode_index = 0;
-                    app.mode = Mode::ResumeSelect;
-                }
-            } else {
-                dispatch_action(ui, app, actions[app.action_index], result);
-            }
-        }
-    }
-
-    if ui.key_code(slt::KeyCode::Enter) {
-        // Resume → go to mode picker; others → dispatch directly
-        if actions[app.action_index] == Action::Resume {
-            if let Some(session) = app.action_session() {
-                app.resume_mode_options = session.agent.resume_mode_options().to_vec();
-                app.resume_mode_index = 0;
-                app.mode = Mode::ResumeSelect;
-            }
-        } else {
-            dispatch_action(ui, app, actions[app.action_index], result);
-        }
+    let clicked = ui
+        .mouse_down()
+        .filter(|&(x, y)| x < ui.width() && (4..4 + mouse_actions.len() as u32).contains(&y))
+        .map(|(_, y)| mouse_actions.start + y as usize - 4);
+    let chosen = take_digit(ui, action_count)
+        .or(clicked)
+        .or_else(|| take_select(ui).then_some(app.action_index));
+    if let Some(index) = chosen {
+        app.action_index = index;
+        choose_action(ui, app, actions[index], result);
     }
 
     let visible_actions = menu_range(action_count, app.action_index, ui.height());
@@ -1764,38 +2089,40 @@ fn ui_action_select(ui: &mut slt::Context, app: &mut App, result: &mut Option<St
         );
         ui.text(format!("  {}/{}", app.action_index + 1, action_count))
             .fg(palette.muted);
-        let _ = ui.container().h(height.saturating_sub(7)).col(|ui| {
-            for (i, act) in actions
-                .iter()
-                .enumerate()
-                .skip(visible_actions.start)
-                .take(visible_actions.len())
-            {
-                let label = if *act == Action::Pin {
-                    if app.is_pinned(session) {
-                        "Unpin Session".to_string()
+        let _ = ui
+            .container()
+            .h(height.saturating_sub(MENU_CHROME))
+            .col(|ui| {
+                for (i, act) in actions
+                    .iter()
+                    .enumerate()
+                    .skip(visible_actions.start)
+                    .take(visible_actions.len())
+                {
+                    let label = if *act == Action::Pin {
+                        if app.is_pinned(session) {
+                            "Unpin Session".to_string()
+                        } else {
+                            "Pin Session".to_string()
+                        }
                     } else {
-                        "Pin Session".to_string()
-                    }
-                } else {
-                    act.to_string()
-                };
-                render_menu_row(
-                    ui,
-                    i,
-                    &label,
-                    &action::action_preview(session, *act),
-                    app.action_index == i,
-                    if *act == Action::Delete {
-                        palette.danger
-                    } else {
-                        palette.text
-                    },
-                );
-            }
-        });
-        ui.text("");
-        let _ = ui.separator_colored(palette.border);
+                        act.to_string()
+                    };
+                    render_menu_row(
+                        ui,
+                        i,
+                        &label,
+                        &action::action_preview(session, *act),
+                        app.action_index == i,
+                        if *act == Action::Delete {
+                            palette.danger
+                        } else {
+                            palette.text
+                        },
+                    );
+                }
+            });
+        let _ = ui.separator().color(palette.border);
         render_footer(
             ui,
             &[
@@ -1807,6 +2134,22 @@ fn ui_action_select(ui: &mut slt::Context, app: &mut App, result: &mut Option<St
             ],
         );
     });
+}
+
+/// Resume opens the mode picker; every other action dispatches directly.
+fn choose_action(
+    ui: &mut slt::Context,
+    app: &mut App,
+    action: Action,
+    result: &mut Option<String>,
+) {
+    if action != Action::Resume {
+        dispatch_action(ui, app, action, result);
+    } else if let Some(session) = app.action_session() {
+        app.resume_mode_options = session.agent.resume_mode_options().to_vec();
+        app.resume_mode_index = 0;
+        app.mode = Mode::ResumeSelect;
+    }
 }
 
 fn dispatch_action(
@@ -1857,47 +2200,29 @@ fn dispatch_action(
     }
 }
 
+/// Move a picker's cursor and return the entry chosen with a digit, Enter or
+/// Right. Single steps wrap around; Tab and Shift+Tab step too.
+fn menu_choice(ui: &mut slt::Context, index: &mut usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let motion = Motion::read_menu(ui);
+    let page = menu_range(count, *index, ui.height()).len();
+    *index = motion.wrap(*index, count, page);
+    take_digit(ui, count).or_else(|| take_select(ui).then_some(*index))
+}
+
 fn ui_agent_select(ui: &mut slt::Context, app: &mut App, result: &mut Option<String>) {
     let palette = app.palette;
     let option_count = app.new_session_options.len();
 
-    if ui.key_code(slt::KeyCode::Esc) {
+    if take_back(ui) {
         app.mode = Mode::ActionSelect;
         return;
     }
-
-    if option_count > 0
-        && (ui.consume_key_code(slt::KeyCode::BackTab)
-            || ui.key_code(slt::KeyCode::Up)
-            || ui.key_mod('p', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('k', slt::KeyModifiers::CONTROL))
-    {
-        app.agent_index = (app.agent_index + option_count - 1) % option_count;
-    } else if option_count > 0
-        && (ui.consume_key_code(slt::KeyCode::Tab)
-            || ui.key_code(slt::KeyCode::Down)
-            || ui.key_mod('n', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('j', slt::KeyModifiers::CONTROL))
-    {
-        app.agent_index = (app.agent_index + 1) % option_count;
-    }
-
-    // Iterate the digit chars themselves: deriving them via `b'1' + i as u8`
-    // needs a lossy usize->u8 cast to say something the range already states.
-    for (i, key) in ('1'..='9').enumerate().take(option_count.min(9)) {
-        if ui.key(key) {
-            app.agent_index = i;
-            dispatch_agent_option(ui, app, result);
-        }
-    }
-
-    if ui.key_code(slt::KeyCode::Enter) {
-        // Enter → go to permission mode picker
-        if let Some(opt) = app.new_session_options.get(app.agent_index) {
-            app.mode_options = permission_options_for(opt.agent);
-            app.mode_index = 0;
-            app.mode = Mode::PermissionSelect;
-        }
+    if let Some(index) = menu_choice(ui, &mut app.agent_index, option_count) {
+        app.agent_index = index;
+        dispatch_agent_option(ui, app, result);
     }
 
     let Some(session) = app.action_session() else {
@@ -1916,32 +2241,34 @@ fn ui_agent_select(ui: &mut slt::Context, app: &mut App, result: &mut Option<Str
         ))
         .fg(palette.muted);
         let visible = menu_range(option_count, app.agent_index, height);
-        let _ = ui.container().h(height.saturating_sub(7)).col(|ui| {
-            if option_count == 0 {
-                ui.text("  No detected agent CLIs").fg(palette.secondary);
-            }
-            for (i, opt) in app
-                .new_session_options
-                .iter()
-                .enumerate()
-                .skip(visible.start)
-                .take(visible.len())
-            {
-                let shell = crate::shell::CommandShell::from_env();
-                let command = opt.agent.new_session_command(&shell);
-                let preview = action::preview_cd_and(&shell, session, &command);
-                render_menu_row(
-                    ui,
-                    i,
-                    &opt.label,
-                    &preview,
-                    i == app.agent_index,
-                    palette.agent(opt.agent),
-                );
-            }
-        });
-        ui.text("");
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui
+            .container()
+            .h(height.saturating_sub(MENU_CHROME))
+            .col(|ui| {
+                if option_count == 0 {
+                    ui.text("  No detected agent CLIs").fg(palette.secondary);
+                }
+                for (i, opt) in app
+                    .new_session_options
+                    .iter()
+                    .enumerate()
+                    .skip(visible.start)
+                    .take(visible.len())
+                {
+                    let shell = crate::shell::CommandShell::from_env();
+                    let command = opt.agent.new_session_command(&shell);
+                    let preview = action::preview_cd_and(&shell, session, &command);
+                    render_menu_row(
+                        ui,
+                        i,
+                        &opt.label,
+                        &preview,
+                        i == app.agent_index,
+                        palette.agent(opt.agent),
+                    );
+                }
+            });
+        let _ = ui.separator().color(palette.border);
         render_footer(
             ui,
             &[
@@ -1971,37 +2298,12 @@ fn ui_permission_select(ui: &mut slt::Context, app: &mut App, result: &mut Optio
     let palette = app.palette;
     let option_count = app.mode_options.len();
 
-    if ui.key_code(slt::KeyCode::Esc) {
+    if take_back(ui) {
         app.mode = Mode::AgentSelect;
         return;
     }
-
-    if option_count > 0
-        && (ui.key_code(slt::KeyCode::BackTab)
-            || ui.key_code(slt::KeyCode::Up)
-            || ui.key_mod('p', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('k', slt::KeyModifiers::CONTROL))
-    {
-        app.mode_index = (app.mode_index + option_count - 1) % option_count;
-    } else if option_count > 0
-        && (ui.key_code(slt::KeyCode::Tab)
-            || ui.key_code(slt::KeyCode::Down)
-            || ui.key_mod('n', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('j', slt::KeyModifiers::CONTROL))
-    {
-        app.mode_index = (app.mode_index + 1) % option_count;
-    }
-
-    // Iterate the digit chars themselves: deriving them via `b'1' + i as u8`
-    // needs a lossy usize->u8 cast to say something the range already states.
-    for (i, key) in ('1'..='9').enumerate().take(option_count.min(9)) {
-        if ui.key(key) {
-            app.mode_index = i;
-            dispatch_mode_option(ui, app, result);
-        }
-    }
-
-    if ui.key_code(slt::KeyCode::Enter) {
+    if let Some(index) = menu_choice(ui, &mut app.mode_index, option_count) {
+        app.mode_index = index;
         dispatch_mode_option(ui, app, result);
     }
 
@@ -2030,30 +2332,32 @@ fn ui_permission_select(ui: &mut slt::Context, app: &mut App, result: &mut Optio
         ))
         .fg(palette.muted);
         let visible = menu_range(options.len(), selected, height);
-        let _ = ui.container().h(height.saturating_sub(7)).col(|ui| {
-            for (i, (label, flags)) in options
-                .iter()
-                .enumerate()
-                .skip(visible.start)
-                .take(visible.len())
-            {
-                let dangerous = flags.contains("dangerously") || label.contains("yolo");
-                render_menu_row(
-                    ui,
-                    i,
-                    label,
-                    flags.trim(),
-                    i == selected,
-                    if dangerous {
-                        palette.danger
-                    } else {
-                        palette.text
-                    },
-                );
-            }
-        });
-        ui.text("");
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui
+            .container()
+            .h(height.saturating_sub(MENU_CHROME))
+            .col(|ui| {
+                for (i, (label, flags)) in options
+                    .iter()
+                    .enumerate()
+                    .skip(visible.start)
+                    .take(visible.len())
+                {
+                    let dangerous = flags.contains("dangerously") || label.contains("yolo");
+                    render_menu_row(
+                        ui,
+                        i,
+                        label,
+                        flags.trim(),
+                        i == selected,
+                        if dangerous {
+                            palette.danger
+                        } else {
+                            palette.text
+                        },
+                    );
+                }
+            });
+        let _ = ui.separator().color(palette.border);
         render_footer(
             ui,
             &[
@@ -2086,37 +2390,12 @@ fn ui_resume_select(ui: &mut slt::Context, app: &mut App, result: &mut Option<St
     let palette = app.palette;
     let option_count = app.resume_mode_options.len();
 
-    if ui.key_code(slt::KeyCode::Esc) {
+    if take_back(ui) {
         app.mode = Mode::ActionSelect;
         return;
     }
-
-    if option_count > 0
-        && (ui.key_code(slt::KeyCode::BackTab)
-            || ui.key_code(slt::KeyCode::Up)
-            || ui.key_mod('p', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('k', slt::KeyModifiers::CONTROL))
-    {
-        app.resume_mode_index = (app.resume_mode_index + option_count - 1) % option_count;
-    } else if option_count > 0
-        && (ui.key_code(slt::KeyCode::Tab)
-            || ui.key_code(slt::KeyCode::Down)
-            || ui.key_mod('n', slt::KeyModifiers::CONTROL)
-            || ui.key_mod('j', slt::KeyModifiers::CONTROL))
-    {
-        app.resume_mode_index = (app.resume_mode_index + 1) % option_count;
-    }
-
-    // Iterate the digit chars themselves: deriving them via `b'1' + i as u8`
-    // needs a lossy usize->u8 cast to say something the range already states.
-    for (i, key) in ('1'..='9').enumerate().take(option_count.min(9)) {
-        if ui.key(key) {
-            app.resume_mode_index = i;
-            dispatch_resume_mode(ui, app, result);
-        }
-    }
-
-    if ui.key_code(slt::KeyCode::Enter) {
+    if let Some(index) = menu_choice(ui, &mut app.resume_mode_index, option_count) {
+        app.resume_mode_index = index;
         dispatch_resume_mode(ui, app, result);
     }
 
@@ -2140,30 +2419,32 @@ fn ui_resume_select(ui: &mut slt::Context, app: &mut App, result: &mut Option<St
         ))
         .fg(palette.muted);
         let visible = menu_range(options.len(), selected, height);
-        let _ = ui.container().h(height.saturating_sub(7)).col(|ui| {
-            for (i, (label, flags)) in options
-                .iter()
-                .enumerate()
-                .skip(visible.start)
-                .take(visible.len())
-            {
-                let dangerous = flags.contains("dangerously") || label.contains("yolo");
-                render_menu_row(
-                    ui,
-                    i,
-                    label,
-                    flags.trim(),
-                    i == selected,
-                    if dangerous {
-                        palette.danger
-                    } else {
-                        palette.text
-                    },
-                );
-            }
-        });
-        ui.text("");
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui
+            .container()
+            .h(height.saturating_sub(MENU_CHROME))
+            .col(|ui| {
+                for (i, (label, flags)) in options
+                    .iter()
+                    .enumerate()
+                    .skip(visible.start)
+                    .take(visible.len())
+                {
+                    let dangerous = flags.contains("dangerously") || label.contains("yolo");
+                    render_menu_row(
+                        ui,
+                        i,
+                        label,
+                        flags.trim(),
+                        i == selected,
+                        if dangerous {
+                            palette.danger
+                        } else {
+                            palette.text
+                        },
+                    );
+                }
+            });
+        let _ = ui.separator().color(palette.border);
         render_footer(
             ui,
             &[
@@ -2189,47 +2470,34 @@ fn dispatch_resume_mode(ui: &mut slt::Context, app: &mut App, result: &mut Optio
 
 fn ui_bulk_delete(ui: &mut slt::Context, app: &mut App) {
     let palette = app.palette;
-    if ui.key_code(slt::KeyCode::Esc) {
+    if take_code(ui, slt::KeyCode::Esc) > 0 {
         app.selected_set.clear();
         app.mode = Mode::Browse;
         return;
     }
-
-    if (ui.key_code(slt::KeyCode::Up)
-        || ui.key_mod('p', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('k', slt::KeyModifiers::CONTROL))
-        && app.selected > 0
-    {
-        app.selected -= 1;
+    let motion = Motion::read(ui, true).with_wheel(ui);
+    if !motion.is_empty() {
+        app.selected = motion.clamp(
+            app.selected,
+            app.filtered_indices.len(),
+            app.viewport_height.saturating_sub(1),
+        );
         app.adjust_scroll();
     }
-
-    if (ui.key_code(slt::KeyCode::Down)
-        || ui.key_mod('n', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('j', slt::KeyModifiers::CONTROL))
-        && !app.filtered_indices.is_empty()
-        && app.selected < app.filtered_indices.len() - 1
-    {
-        app.selected += 1;
-        app.adjust_scroll();
-    }
-
-    if ui.key(' ') {
+    // Space checks the row and advances, so a held Space checks a run of rows.
+    for _ in 0..take_char(ui, ' ') {
         if let Some((agent, id)) = app
-            .filtered_indices
-            .get(app.selected)
-            .and_then(|&i| app.sessions.get(i))
-            .map(|s| (s.agent, s.session_id.clone()))
+            .selected_session()
+            .map(|session| (session.agent, session.session_id.clone()))
         {
             app.toggle_checked(agent, &id);
         }
-        if !app.filtered_indices.is_empty() && app.selected < app.filtered_indices.len() - 1 {
+        if app.selected + 1 < app.filtered_indices.len() {
             app.selected += 1;
             app.adjust_scroll();
         }
     }
-
-    if ui.key_code(slt::KeyCode::Enter) && !app.selected_set.is_empty() {
+    if take_keys(ui, |key| key.code == slt::KeyCode::Enter) > 0 && !app.selected_set.is_empty() {
         app.delete_index = 1;
         app.pending_delete = None;
         app.mode = Mode::DeleteConfirm;
@@ -2252,6 +2520,7 @@ fn ui_bulk_delete(ui: &mut slt::Context, app: &mut App) {
                 });
             });
 
+        app.prepare_highlights();
         let _ = ui.container().h(app.viewport_height as u32).col(|ui| {
             render_session_list(ui, app, true);
         });
@@ -2281,7 +2550,7 @@ fn ui_bulk_delete(ui: &mut slt::Context, app: &mut App) {
 fn ui_delete_confirm(ui: &mut slt::Context, app: &mut App) {
     let is_bulk = !app.selected_set.is_empty();
 
-    if ui.key_code(slt::KeyCode::Esc) {
+    if take_code(ui, slt::KeyCode::Esc) + take_code(ui, slt::KeyCode::Backspace) > 0 {
         app.pending_delete = None;
         if is_bulk {
             app.mode = Mode::BulkDelete;
@@ -2291,23 +2560,21 @@ fn ui_delete_confirm(ui: &mut slt::Context, app: &mut App) {
         return;
     }
 
-    if ui.key_code(slt::KeyCode::Left)
-        || ui.key_code(slt::KeyCode::Right)
-        || ui.key_code(slt::KeyCode::Up)
-        || ui.key_code(slt::KeyCode::Down)
-        || ui.key('h')
-        || ui.key('l')
-        || ui.key('j')
-        || ui.key('k')
-        || ui.key_mod('h', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('l', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('j', slt::KeyModifiers::CONTROL)
-        || ui.key_mod('k', slt::KeyModifiers::CONTROL)
-    {
+    // Two choices: every arrow (and h/j/k/l, with or without Ctrl) flips the
+    // selection, so an even number of presses in one batch cancels out.
+    let flips = take_keys(ui, |key| {
+        matches!(
+            key.code,
+            slt::KeyCode::Left | slt::KeyCode::Right | slt::KeyCode::Up | slt::KeyCode::Down
+        ) || ['h', 'j', 'k', 'l']
+            .into_iter()
+            .any(|letter| key.code == slt::KeyCode::Char(letter))
+    });
+    if flips % 2 == 1 {
         app.delete_index = if app.delete_index == 0 { 1 } else { 0 };
     }
 
-    if ui.key_code(slt::KeyCode::Enter) {
+    if take_keys(ui, |key| key.code == slt::KeyCode::Enter) > 0 {
         if app.delete_index == 0 {
             if is_bulk {
                 // Resolve identities to sessions at delete time. Keying by
@@ -2502,7 +2769,7 @@ fn render_delete_dialog(
                 );
             });
         }
-        let _ = ui.separator_colored(palette.border);
+        let _ = ui.separator().color(palette.border);
         render_footer(
             ui,
             &[
@@ -2537,14 +2804,14 @@ fn render_session_list(ui: &mut slt::Context, app: &App, bulk_mode: bool) {
     // Use the cached project-name column width computed in update_filter().
     // Fallback path only runs if the cache was never populated (first frame
     // before any filter), which is cheap since the list is small.
-    let name_col_width = app.name_col_width_cache.unwrap_or_else(|| {
-        app.filtered_indices
-            .iter()
-            .map(|&i| UnicodeWidthStr::width(app.sessions[i].project_name.as_str()))
-            .max()
-            .unwrap_or(0)
-            .min(30)
-    });
+    let name_col_width = app.name_col_width_cache.unwrap_or(30);
+    // One width for the time column on screen, so the branch column ends in
+    // the same place on every row.
+    let time_col_width = app.filtered_indices[app.scroll_offset.min(end)..end]
+        .iter()
+        .map(|&i| text::width(&app.sessions[i].time_display()))
+        .max()
+        .unwrap_or(0);
 
     for vi in app.scroll_offset..end {
         let session_idx = app.filtered_indices[vi];
@@ -2592,6 +2859,7 @@ fn render_session_list(ui: &mut slt::Context, app: &App, bulk_mode: bool) {
                 None,
                 summary_text,
                 name_col_width,
+                time_col_width,
             );
 
             let _ = ui.row(|ui| {
@@ -2610,7 +2878,7 @@ fn render_session_list(ui: &mut slt::Context, app: &App, bulk_mode: bool) {
                 (false, true) => " *",
                 (false, false) => "  ",
             };
-            let match_positions = app.match_positions.get(vi).map(Vec::as_slice);
+            let match_positions = app.highlights(session_idx);
             let summary_offset = app
                 .summary_offsets
                 .get(&session.agent)
@@ -2635,6 +2903,7 @@ fn render_session_list(ui: &mut slt::Context, app: &App, bulk_mode: bool) {
                 match_positions,
                 summary_text,
                 name_col_width,
+                time_col_width,
             );
 
             let _ = ui.row(|ui| {
@@ -2695,11 +2964,7 @@ fn render_session_list_compact(ui: &mut slt::Context, app: &App) {
             );
             ui.styled(" ", slt::Style::new().bg(bg));
             let name = text::fit(&session.project_name, name_width);
-            let positions = app
-                .match_positions
-                .get(vi)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
+            let positions = app.highlights(app.filtered_indices[vi]).unwrap_or_default();
             render_chunks(ui, highlight_text(&name, positions, 0, bg, palette));
             ui.styled(" ", slt::Style::new().bg(bg));
             let time = text::truncate(time, time_width);
@@ -2726,6 +2991,7 @@ fn build_session_row(
     match_positions: Option<&[u32]>,
     summary_text: Option<&str>,
     name_col_width: usize,
+    time_col_width: usize,
 ) -> Vec<StyledChunk> {
     let mut chunks: Vec<StyledChunk> = Vec::new();
 
@@ -2736,7 +3002,8 @@ fn build_session_row(
     ));
 
     let time_str = session.time_display();
-    let time_width = UnicodeWidthStr::width(time_str.as_str()) + 2;
+    let time_pad = time_col_width.saturating_sub(text::width(&time_str));
+    let time_width = text::width(&time_str) + time_pad + 2;
     let right_display_width = time_width + right_margin;
 
     let git_info_str = if let Some(wt) = &session.worktree {
@@ -2810,7 +3077,7 @@ fn build_session_row(
         chunks.push((git_str, slt::Style::new().fg(palette.secondary).bg(bg)));
     }
     chunks.push((
-        format!("  {time_str}"),
+        format!("  {}{time_str}", " ".repeat(time_pad)),
         slt::Style::new()
             .fg(palette.row_muted(bg == palette.selection_bg))
             .bg(bg),
@@ -3015,8 +3282,9 @@ mod slt_upgrade_tests {
                 &mut app,
                 EventBuilder::new().key_code(KeyCode::BackTab),
             );
+            let last = *Agent::all().last().unwrap();
             assert_eq!(app.agent_index, Agent::all().len() - 1);
-            backend.assert_contains("16) Muse Code");
+            backend.assert_contains(&format!("{}) {last}", Agent::all().len()));
             assert!(
                 step(
                     &mut backend,
@@ -3026,7 +3294,7 @@ mod slt_upgrade_tests {
                 .is_none()
             );
             assert_eq!(app.mode, Mode::PermissionSelect);
-            assert_eq!(app.mode_options, Agent::Muse.resume_mode_options());
+            assert_eq!(app.mode_options, last.resume_mode_options());
         }
     }
 
@@ -3582,8 +3850,13 @@ mod slt_upgrade_tests {
                         Some(palette.agent(Agent::Codex))
                     );
                 }
+                let label_width = if width >= 60 { cli_name_width() } else { 5 };
                 assert_eq!(
-                    backend.buffer().get(label_x + 7, 0).style.fg,
+                    backend
+                        .buffer()
+                        .get(label_x + label_width as u32 + 2, 0)
+                        .style
+                        .fg,
                     Some(palette.row_text(true))
                 );
                 assert!(text::width(&backend.line(0)) <= width as usize);
@@ -3732,6 +4005,7 @@ mod slt_upgrade_tests {
                 Some(&[0]),
                 Some("Summary"),
                 25,
+                0,
             );
             for (value, style) in &chunks {
                 if value.trim().is_empty() {
@@ -3852,6 +4126,290 @@ mod slt_upgrade_tests {
             assert_eq!(app.selection_count(), 0);
             assert_eq!(app.sessions.len(), Agent::all().len());
             backend.assert_contains("0 selected");
+        }
+    }
+
+    /// Keys added for list and menu navigation, one test per screen.
+    mod navigation {
+        use super::*;
+
+        fn key(code: KeyCode) -> EventBuilder {
+            EventBuilder::new().key_code(code)
+        }
+
+        fn ctrl(code: KeyCode) -> EventBuilder {
+            EventBuilder::new().key_with(code, KeyModifiers::CONTROL)
+        }
+
+        fn ready() -> (App, TestBackend) {
+            let mut app = app();
+            let mut backend = TestBackend::new(80, 16);
+            step(&mut backend, &mut app, EventBuilder::new());
+            (app, backend)
+        }
+
+        #[test]
+        fn keys_in_one_batch_apply_in_arrival_order() {
+            let (mut app, mut backend) = ready();
+            let last = app.filtered_indices.len() - 1;
+            assert!(last >= 3);
+            step(
+                &mut backend,
+                &mut app,
+                key(KeyCode::Down).key_code(KeyCode::Down),
+            );
+            assert_eq!(app.selected, 2);
+            // Down, Down, then Ctrl+Home in one batch ends on the first row.
+            step(
+                &mut backend,
+                &mut app,
+                key(KeyCode::Down)
+                    .key_code(KeyCode::Down)
+                    .key_with(KeyCode::Home, KeyModifiers::CONTROL),
+            );
+            assert_eq!(app.selected, 0);
+            // Up, then Ctrl+End ends on the last row, not one above it.
+            step(
+                &mut backend,
+                &mut app,
+                key(KeyCode::Up).key_with(KeyCode::End, KeyModifiers::CONTROL),
+            );
+            assert_eq!(app.selected, last);
+            // Ctrl+Home then Down: a step after a jump still counts.
+            step(
+                &mut backend,
+                &mut app,
+                ctrl(KeyCode::Home).key_code(KeyCode::Down),
+            );
+            assert_eq!(app.selected, 1);
+            // Up at the top stops there, so a following Down moves to row 1.
+            step(&mut backend, &mut app, ctrl(KeyCode::Home));
+            step(
+                &mut backend,
+                &mut app,
+                key(KeyCode::Up).key_code(KeyCode::Down),
+            );
+            assert_eq!(app.selected, 1);
+        }
+
+        #[test]
+        fn motion_folds_steps_in_order_for_lists_and_menus() {
+            let motion = |steps: &[Step]| Motion {
+                steps: steps.to_vec(),
+            };
+            use Step::*;
+            assert_eq!(motion(&[Down, Down, First]).clamp(10, 20, 5), 0);
+            assert_eq!(motion(&[Up, Last]).clamp(10, 20, 5), 19);
+            assert_eq!(motion(&[Last, Up]).clamp(10, 20, 5), 18);
+            assert_eq!(motion(&[Up, Down]).clamp(0, 20, 5), 1);
+            assert_eq!(motion(&[PageDown, PageDown]).clamp(15, 20, 5), 19);
+            assert_eq!(motion(&[Down]).clamp(0, 0, 5), 0);
+            // Menus: single steps wrap, pages and jumps stop at the ends.
+            assert_eq!(motion(&[Up]).wrap(0, 4, 2), 3);
+            assert_eq!(motion(&[Down, Down]).wrap(3, 4, 2), 1);
+            assert_eq!(motion(&[PageDown, Down]).wrap(2, 4, 2), 0);
+            assert_eq!(motion(&[Last, First, Up]).wrap(1, 4, 2), 3);
+            assert_eq!(motion(&[Up]).wrap(0, 0, 2), 0);
+        }
+
+        #[test]
+        fn browse_pages_and_jumps_while_home_end_stay_with_the_caret() {
+            let (mut app, mut backend) = ready();
+            let last = app.filtered_indices.len() - 1;
+            let page = app.viewport_height - 1;
+            for (events, expected) in [
+                (key(KeyCode::PageDown), page),
+                (key(KeyCode::PageDown), 2 * page),
+                (key(KeyCode::PageUp), page),
+                (ctrl(KeyCode::End), last),
+                (key(KeyCode::PageDown), last),
+                (ctrl(KeyCode::Home), 0),
+                (key(KeyCode::PageUp), 0),
+                (ctrl(KeyCode::Char('n')), 1),
+                (ctrl(KeyCode::Char('j')), 2),
+                (ctrl(KeyCode::Char('p')), 1),
+                (ctrl(KeyCode::Char('k')), 0),
+            ] {
+                step(&mut backend, &mut app, events);
+                assert_eq!(app.selected, expected);
+                assert!(app.selected >= app.scroll_offset);
+                assert!(app.selected < app.scroll_offset + app.viewport_height);
+            }
+            assert!(app.query.is_empty());
+
+            step(
+                &mut backend,
+                &mut app,
+                EventBuilder::new().key('n').key('e'),
+            );
+            step(&mut backend, &mut app, key(KeyCode::Down));
+            step(&mut backend, &mut app, key(KeyCode::Home));
+            assert_eq!(app.search_textarea.cursor_col, 0);
+            step(&mut backend, &mut app, EventBuilder::new().key('x'));
+            assert_eq!(app.query, "xne");
+            step(&mut backend, &mut app, key(KeyCode::End));
+            assert_eq!(app.search_textarea.cursor_col, 3);
+            assert_eq!(app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn keys_in_the_frame_after_leaving_search_reach_the_next_screen() {
+            let (mut app, mut backend) = ready();
+            let mut result = None;
+            let mut frame = |app: &mut App, events: EventBuilder, focus_count: usize| {
+                backend.render_with_events(events.build(), 0, focus_count, |ui| {
+                    render(ui, app, &mut result)
+                });
+            };
+            frame(&mut app, key(KeyCode::Enter), 1);
+            assert_eq!(app.mode, Mode::ActionSelect);
+            // The search field was focused last frame; SLT would still hand it
+            // Up/Down/Enter this frame.
+            frame(&mut app, key(KeyCode::Down), 0);
+            assert_eq!(app.action_index, 1);
+            frame(&mut app, key(KeyCode::Enter), 0);
+            assert_eq!(app.mode, Mode::AgentSelect);
+            frame(&mut app, key(KeyCode::Backspace), 0);
+            assert_eq!(app.mode, Mode::ActionSelect);
+            frame(&mut app, EventBuilder::new().key('1'), 0);
+            assert_eq!(app.mode, Mode::ResumeSelect);
+            assert!(app.query.is_empty());
+        }
+
+        #[test]
+        fn menus_wrap_single_steps_and_leave_with_left_or_backspace() {
+            let (mut app, mut backend) = ready();
+            for back in [KeyCode::Left, KeyCode::Backspace, KeyCode::Esc] {
+                step(&mut backend, &mut app, key(KeyCode::Enter));
+                assert_eq!(app.mode, Mode::ActionSelect);
+                step(&mut backend, &mut app, key(back.clone()));
+                assert_eq!(app.mode, Mode::Browse, "{back:?}");
+            }
+            assert!(app.query.is_empty());
+
+            step(&mut backend, &mut app, key(KeyCode::Enter));
+            let last = available_actions(app.action_session().unwrap()).len() - 1;
+            for (events, expected) in [
+                (key(KeyCode::End), last),
+                (key(KeyCode::Down), 0),
+                (key(KeyCode::Up), last),
+                (key(KeyCode::Home), 0),
+                (EventBuilder::new().key('j'), 1),
+                (EventBuilder::new().key('k'), 0),
+                (key(KeyCode::PageDown), last),
+                (key(KeyCode::PageDown), last),
+                (key(KeyCode::PageUp), 0),
+            ] {
+                step(&mut backend, &mut app, events);
+                assert_eq!(app.action_index, expected);
+            }
+            step(&mut backend, &mut app, key(KeyCode::Right));
+            assert_eq!(app.mode, Mode::ResumeSelect);
+            step(&mut backend, &mut app, key(KeyCode::Left));
+            assert_eq!(app.mode, Mode::ActionSelect);
+
+            step(&mut backend, &mut app, key(KeyCode::Down));
+            step(&mut backend, &mut app, key(KeyCode::Right));
+            assert_eq!(app.mode, Mode::AgentSelect);
+            step(&mut backend, &mut app, key(KeyCode::End));
+            assert_eq!(app.agent_index, app.new_session_options.len() - 1);
+            step(&mut backend, &mut app, key(KeyCode::Down));
+            assert_eq!(app.agent_index, 0);
+            step(&mut backend, &mut app, key(KeyCode::Right));
+            assert_eq!(app.mode, Mode::PermissionSelect);
+            step(&mut backend, &mut app, key(KeyCode::Backspace));
+            assert_eq!(app.mode, Mode::AgentSelect);
+        }
+
+        #[test]
+        fn project_groups_open_and_close_with_right_and_left() {
+            let (mut app, mut backend) = ready();
+            step(&mut backend, &mut app, ctrl(KeyCode::Char('g')));
+            assert_eq!(app.mode, Mode::GroupedBrowse);
+            let first = app.groups[0].project_path.clone();
+
+            step(&mut backend, &mut app, key(KeyCode::Right));
+            assert!(app.group_expanded.contains(&first));
+            assert_eq!(app.grouped_selected, 0);
+            backend.assert_contains("Collapse");
+            step(&mut backend, &mut app, key(KeyCode::Right));
+            assert_eq!(app.grouped_selected, 1);
+            backend.assert_contains("Actions");
+            step(&mut backend, &mut app, key(KeyCode::Right));
+            assert_eq!(app.grouped_selected, 1);
+            assert_eq!(app.mode, Mode::GroupedBrowse);
+            step(&mut backend, &mut app, key(KeyCode::Left));
+            assert_eq!(app.grouped_selected, 0);
+            assert!(app.group_expanded.contains(&first));
+            step(&mut backend, &mut app, key(KeyCode::Left));
+            assert!(!app.group_expanded.contains(&first));
+
+            let last = app.groups.len() - 1;
+            let page = app.viewport_height - 1;
+            for (events, expected) in [
+                (key(KeyCode::End), last),
+                (key(KeyCode::Home), 0),
+                (key(KeyCode::PageDown), page),
+                (key(KeyCode::PageUp), 0),
+                (EventBuilder::new().scroll_down(1, 5), 1),
+            ] {
+                step(&mut backend, &mut app, events);
+                assert_eq!(app.grouped_selected, expected);
+            }
+        }
+
+        #[test]
+        fn details_open_actions_with_right_and_close_with_backspace() {
+            let (mut app, mut backend) = ready();
+            step(&mut backend, &mut app, ctrl(KeyCode::Char('l')));
+            assert_eq!(app.mode, Mode::Preview);
+            step(&mut backend, &mut app, key(KeyCode::Right));
+            assert_eq!(app.mode, Mode::ActionSelect);
+            step(&mut backend, &mut app, key(KeyCode::Esc));
+            step(&mut backend, &mut app, ctrl(KeyCode::Char('l')));
+            step(&mut backend, &mut app, ctrl(KeyCode::Char('n')));
+            assert_eq!(app.selected, 1);
+            step(&mut backend, &mut app, key(KeyCode::Backspace));
+            assert_eq!(app.mode, Mode::Browse);
+            assert!(app.query.is_empty());
+
+            for back in [KeyCode::Left, KeyCode::Backspace] {
+                step(&mut backend, &mut app, key(KeyCode::F(1)));
+                assert_eq!(app.mode, Mode::Help);
+                step(&mut backend, &mut app, key(back.clone()));
+                assert_eq!(app.mode, Mode::Browse, "{back:?}");
+            }
+        }
+
+        #[test]
+        fn bulk_delete_pages_and_confirmation_backs_out_with_backspace() {
+            let (mut app, mut backend) = ready();
+            step(&mut backend, &mut app, ctrl(KeyCode::Char('d')));
+            assert_eq!(app.mode, Mode::BulkDelete);
+            let last = app.filtered_indices.len() - 1;
+            let page = app.viewport_height - 1;
+            for (events, expected) in [
+                (key(KeyCode::End), last),
+                (key(KeyCode::Home), 0),
+                (key(KeyCode::PageDown), page),
+                (key(KeyCode::PageUp), 0),
+            ] {
+                step(&mut backend, &mut app, events);
+                assert_eq!(app.selected, expected);
+            }
+            let deletable = app
+                .filtered_indices
+                .iter()
+                .position(|&i| app.sessions[i].agent.supports_delete())
+                .unwrap();
+            app.selected = deletable;
+            step(&mut backend, &mut app, EventBuilder::new().key(' '));
+            assert_eq!(app.selection_count(), 1);
+            step(&mut backend, &mut app, key(KeyCode::Enter));
+            assert_eq!(app.mode, Mode::DeleteConfirm);
+            step(&mut backend, &mut app, key(KeyCode::Backspace));
+            assert_eq!(app.mode, Mode::BulkDelete);
+            assert_eq!(app.selection_count(), 1);
         }
     }
 }

@@ -4,6 +4,7 @@ use walkdir::WalkDir;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::scanner::prompt::{self, Prompt};
 use crate::scanner::{
     first_line_truncated, for_each_bounded_line, project_name_from_path, read_first_line,
     read_first_line_result,
@@ -32,16 +33,19 @@ fn scan_roots(
     } else {
         collect_live_session_ids(codex_dir)
     };
-    if let Some(mut sessions) = scan_sqlite(sqlite_dir, &HashMap::new(), live_session_ids.as_ref())?
-    {
+    if let Some(mut sessions) = scan_sqlite(sqlite_dir, live_session_ids.as_ref())? {
         let live_ids: HashSet<String> = sessions
             .iter()
             .map(|session| session.session_id.clone())
             .collect();
         let summaries = read_history_summaries(codex_dir, Some(&live_ids))?;
         for session in &mut sessions {
-            if let Some(history) = summaries.get(&session.session_id) {
-                session.summaries.clone_from(history);
+            // Typed history wins over the SQLite title, but a history made of
+            // `/status`-style commands must not hide a real first prompt.
+            if let Some(history) = summaries.get(&session.session_id)
+                && (!history.real.is_empty() || session.summaries.is_empty())
+            {
+                session.summaries = history.summaries();
             }
         }
         sessions.sort_by(|a, b| crate::model::compare_sessions(a, b, crate::model::SortMode::Time));
@@ -130,7 +134,6 @@ fn collect_live_session_ids(codex_dir: &std::path::Path) -> Option<HashSet<Strin
 /// but never deleted from Codex's database.
 fn scan_sqlite(
     codex_dir: &std::path::Path,
-    summaries: &HashMap<String, Vec<String>>,
     live_session_ids: Option<&HashSet<String>>,
 ) -> Result<Option<Vec<Session>>, AgfError> {
     // Find the latest state_*.sqlite file
@@ -230,18 +233,9 @@ fn scan_sqlite(
 
         let project_name = project_name_from_path(&cwd);
 
-        // Build summaries: prefer history.jsonl, fall back to title/first_msg
-        let session_summaries = if let Some(s) = summaries.get(&session_id) {
-            s.clone()
-        } else {
-            // Use first line of title (can be very long), or first_user_message
-            let summary =
-                first_line_truncated(&title, 200).or_else(|| first_line_truncated(&first_msg, 200));
-            match summary {
-                Some(s) => vec![s],
-                None => Vec::new(),
-            }
-        };
+        // First line of the title (can be very long), else first_user_message.
+        // history.jsonl, when it has real prompts, replaces this in scan_roots.
+        let session_summaries = sqlite_summary(&title, &first_msg).into_iter().collect();
 
         sessions.push(Session {
             agent: Agent::Codex,
@@ -334,7 +328,7 @@ fn state_db_index(path: &std::path::Path) -> Option<u64> {
 /// Fallback: scan JSONL session files via walkdir (legacy format).
 fn scan_jsonl(
     codex_dir: &std::path::Path,
-    summaries: &HashMap<String, Vec<String>>,
+    summaries: &HashMap<String, HistorySummaries>,
 ) -> Result<Vec<Session>, AgfError> {
     use serde::Deserialize;
 
@@ -403,8 +397,7 @@ fn scan_jsonl(
         let header_timestamp = payload
             .timestamp
             .as_deref()
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.timestamp_millis())
+            .and_then(crate::time::parse_rfc3339_ms)
             .unwrap_or(0);
         // Legacy rollout headers contain creation time. The rollout mtime is
         // the durable last-activity fallback and keeps legacy sessions aligned
@@ -423,7 +416,10 @@ fn scan_jsonl(
         let timestamp = header_timestamp.max(mtime);
 
         let git_branch = payload.git.and_then(|g| g.branch);
-        let session_summaries = summaries.get(&session_id).cloned().unwrap_or_default();
+        let session_summaries = summaries
+            .get(&session_id)
+            .map(HistorySummaries::summaries)
+            .unwrap_or_default();
 
         sessions.push(Session {
             agent: Agent::Codex,
@@ -449,6 +445,53 @@ struct HistoryEntry {
     text: Option<String>,
 }
 
+/// Clean a Codex prompt for display: Codex's composer stores Markdown, so
+/// decode its character references before stripping injected context.
+fn clean_prompt(raw: &str) -> Option<Prompt> {
+    prompt::classify(&prompt::decode_char_refs(raw))
+}
+
+/// First display line of the SQLite title, else of `first_user_message`,
+/// preferring a real prompt over a slash command.
+fn sqlite_summary(title: &str, first_message: &str) -> Option<String> {
+    let mut command = None;
+    for raw in [title, first_message] {
+        match clean_prompt(raw) {
+            Some(Prompt::Real(text)) => return first_line_truncated(&text, 200),
+            Some(Prompt::Command(text)) => {
+                command.get_or_insert(text);
+            }
+            None => {}
+        }
+    }
+    command.and_then(|text| first_line_truncated(&text, 200))
+}
+
+/// Prompts typed into one session, newest first.
+#[derive(Debug, Default)]
+struct HistorySummaries {
+    /// Up to `MAX_SUMMARIES` real prompts.
+    real: Vec<String>,
+    /// Newest command (`/status`, `!ls`), used only when `real` is empty.
+    command: Option<String>,
+}
+
+impl HistorySummaries {
+    fn summaries(&self) -> Vec<String> {
+        if self.real.is_empty() {
+            self.command.iter().cloned().collect()
+        } else {
+            self.real.clone()
+        }
+    }
+}
+
+#[derive(Default)]
+struct HistoryAccumulator {
+    real: Vec<(f64, String)>,
+    command: Option<(f64, String)>,
+}
+
 /// Read `~/.codex/history.jsonl` and group user-prompt summaries by
 /// `session_id`, newest-first.
 ///
@@ -462,9 +505,9 @@ struct HistoryEntry {
 fn read_history_summaries(
     codex_dir: &std::path::Path,
     live_session_ids: Option<&HashSet<String>>,
-) -> Result<HashMap<String, Vec<String>>, AgfError> {
+) -> Result<HashMap<String, HistorySummaries>, AgfError> {
     let path = codex_dir.join("history.jsonl");
-    let mut summaries: HashMap<String, Vec<(f64, String)>> = HashMap::new();
+    let mut summaries: HashMap<String, HistoryAccumulator> = HashMap::new();
 
     if !path.exists() {
         return Ok(HashMap::new());
@@ -487,20 +530,33 @@ fn read_history_summaries(
             return;
         }
         let ts = entry.ts.unwrap_or(0.0);
-        let text = match entry.text {
-            Some(t) if !t.is_empty() => t,
-            _ => return,
+        let Some(prompt) = entry.text.as_deref().and_then(clean_prompt) else {
+            return;
         };
         let entries = summaries.entry(session_id).or_default();
-        if entries.len() < MAX_SUMMARIES {
-            entries.push((ts, text));
-        } else if let Some((oldest_index, _)) = entries
+        let text = match prompt {
+            Prompt::Command(text) => {
+                if entries
+                    .command
+                    .as_ref()
+                    .is_none_or(|(newest, _)| ts >= *newest)
+                {
+                    entries.command = Some((ts, text));
+                }
+                return;
+            }
+            Prompt::Real(text) => text,
+        };
+        let real = &mut entries.real;
+        if real.len() < MAX_SUMMARIES {
+            real.push((ts, text));
+        } else if let Some((oldest_index, _)) = real
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b)| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            && ts > entries[oldest_index].0
+            && ts > real[oldest_index].0
         {
-            entries[oldest_index] = (ts, text);
+            real[oldest_index] = (ts, text);
         }
     });
     if !completed {
@@ -510,8 +566,13 @@ fn read_history_summaries(
     Ok(summaries
         .into_iter()
         .map(|(k, mut v)| {
-            v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            (k, v.into_iter().map(|(_, s)| s).collect())
+            v.real
+                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let history = HistorySummaries {
+                real: v.real.into_iter().map(|(_, s)| s).collect(),
+                command: v.command.map(|(_, s)| s),
+            };
+            (k, history)
         })
         .collect())
 }
@@ -576,9 +637,7 @@ mod tests {
         seed_state_db(&db, &[("orphan", "/x"), ("live", "/x")]);
         let live = HashSet::from(["live".to_string()]);
 
-        let sessions = scan_sqlite(&dir, &HashMap::new(), Some(&live))
-            .unwrap()
-            .unwrap();
+        let sessions = scan_sqlite(&dir, Some(&live)).unwrap().unwrap();
 
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "live");
@@ -616,7 +675,7 @@ mod tests {
         }
         drop(conn);
 
-        let sessions = scan_sqlite(&dir, &HashMap::new(), None).unwrap().unwrap();
+        let sessions = scan_sqlite(&dir, None).unwrap().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "live");
     }
@@ -626,7 +685,7 @@ mod tests {
         let dir = make_codex_dir("broken-state");
         fs::write(dir.join("state_1.sqlite"), b"not a sqlite database").unwrap();
 
-        assert!(scan_sqlite(&dir, &HashMap::new(), None).is_err());
+        assert!(scan_sqlite(&dir, None).is_err());
     }
 
     #[test]
@@ -718,11 +777,101 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         // Newest-first order: 120.0 before 100.0.
         assert_eq!(
-            summaries.get("live-a").map(|v| v.as_slice()),
+            summaries.get("live-a").map(|v| v.real.as_slice()),
             Some(&["kept-A2".to_string(), "kept-A1".to_string()][..])
         );
         assert!(!summaries.contains_key("dead-b"));
         assert!(!summaries.contains_key("dead-c"));
+    }
+
+    #[test]
+    fn sqlite_summary_skips_injected_context_and_markdown_escapes() {
+        // Codex IDE extensions put attached files before the request.
+        assert_eq!(
+            sqlite_summary(
+                "# Files mentioned by the user:\n\n## plan.pdf: /home/u/plan.pdf\n\n## My request:\nreview the plan\nthen more",
+                ""
+            )
+            .as_deref(),
+            Some("review the plan")
+        );
+        // The composer's Markdown serializer escapes a leading space.
+        assert_eq!(
+            sqlite_summary("&#x20;Gemma4 - start here", "").as_deref(),
+            Some("Gemma4 - start here")
+        );
+        // A title made only of injected context falls through to the prompt.
+        assert_eq!(
+            sqlite_summary(
+                "<environment_context>\n<cwd>/x</cwd>\n</environment_context>",
+                "<user_instructions>be terse</user_instructions>\n\nreal first prompt"
+            )
+            .as_deref(),
+            Some("real first prompt")
+        );
+        assert_eq!(
+            sqlite_summary(
+                "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>x</INSTRUCTIONS>",
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            sqlite_summary("<turn_aborted>interrupted</turn_aborted>", "/review").as_deref(),
+            Some("/review")
+        );
+        assert_eq!(
+            sqlite_summary("plain title", "ignored").as_deref(),
+            Some("plain title")
+        );
+    }
+
+    #[test]
+    fn history_commands_never_replace_a_real_sqlite_title() {
+        let dir = make_codex_dir("hist-commands");
+        let rollout = dir.join("r.jsonl");
+        fs::write(&rollout, b"{}\n").unwrap();
+        let conn = Connection::open(dir.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                git_branch TEXT, first_user_message TEXT NOT NULL DEFAULT '', rollout_path TEXT
+            );",
+        )
+        .unwrap();
+        for (id, title) in [
+            ("cmds", "&#x20;real title"),
+            ("mixed", "old title"),
+            ("blank", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO threads (id, cwd, title, rollout_path) VALUES (?1, '/tmp/p', ?2, ?3)",
+                rusqlite::params![id, title, rollout.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        seed_history_jsonl(
+            &dir,
+            &[
+                ("cmds", 1.0, "/status"),
+                ("cmds", 2.0, "!ls"),
+                ("mixed", 3.0, "typed prompt"),
+                ("mixed", 4.0, "/exit"),
+                ("blank", 5.0, "/model"),
+                ("blank", 6.0, "/status"),
+            ],
+        );
+
+        let sessions: HashMap<String, Session> = scan_roots(&dir, &dir)
+            .unwrap()
+            .into_iter()
+            .map(|session| (session.session_id.clone(), session))
+            .collect();
+        assert_eq!(sessions["cmds"].summaries, ["real title"]);
+        assert_eq!(sessions["mixed"].summaries, ["typed prompt"]);
+        assert_eq!(sessions["blank"].summaries, ["/status"]);
     }
 
     /// `None` (caller could not enumerate the live set) preserves the legacy

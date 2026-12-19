@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::error::AgfError;
 use crate::model::{Agent, Session, normalize_timestamp};
 
+use super::prompt::{self, Prompt};
 use super::{collapse_whitespace, project_name_from_path, read_head_tail, truncate};
 
 const WINDOW_BYTES: u64 = 256 * 1024;
@@ -82,6 +83,8 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
     })?;
     let mut workspace = None;
     let mut summaries = Vec::new();
+    // Latest slash command, shown only when the session has no real prompt.
+    let mut command: Option<String> = None;
     let mut recap = None;
     let mut timestamp = 0;
     for line in content.head.lines().chain(content.tail.lines()) {
@@ -118,7 +121,19 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
                 let event = &record["payload"]["event"];
                 match event.get("kind").and_then(Value::as_str) {
                     Some("started") => {
-                        if let Some(prompt) = preview(event.get("prompt"))
+                        let cleaned = match event
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .and_then(prompt::classify)
+                        {
+                            Some(Prompt::Real(text)) => Some(text),
+                            Some(Prompt::Command(text)) => {
+                                command = Some(text);
+                                None
+                            }
+                            None => None,
+                        };
+                        if let Some(prompt) = cleaned.as_deref().and_then(preview_text)
                             && !summaries.contains(&prompt)
                         {
                             summaries.push(prompt);
@@ -142,6 +157,9 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
         return Ok(None);
     };
     summaries.reverse();
+    if summaries.is_empty() {
+        summaries.extend(command.as_deref().and_then(preview_text));
+    }
     Ok(Some(Session {
         agent: Agent::Muse,
         session_id: id.to_string(),
@@ -159,9 +177,11 @@ fn parse_session(path: &Path) -> Result<Option<Session>, AgfError> {
 }
 
 fn preview(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(collapse_whitespace)
+    value.and_then(Value::as_str).and_then(preview_text)
+}
+
+fn preview_text(text: &str) -> Option<String> {
+    Some(collapse_whitespace(text))
         .filter(|text| !text.is_empty())
         .map(|text| truncate(&text, 200))
 }
@@ -266,6 +286,30 @@ mod tests {
     }
 
     #[test]
+    fn commands_and_injected_context_are_not_prompt_previews() {
+        let fixture = Fixture::new();
+        let mut content = FIXTURE.to_string();
+        for (i, prompt) in ["/model", "<system-reminder>ctx</system-reminder>"]
+            .into_iter()
+            .enumerate()
+        {
+            content.push_str(&event(
+                "runtime.session",
+                json!({"kind":"run","event":{"kind":"started","prompt":prompt}}),
+                1_788_220_806_000_000 + i as i64,
+            ));
+        }
+        fixture.write(&content);
+        let session = scan_from(&fixture.0).unwrap().pop().unwrap();
+        assert_eq!(session.summaries, ["AGF fixture prompt 한국어"]);
+
+        let fixture = Fixture::new();
+        fixture.write(&FIXTURE.replace("AGF fixture prompt 한국어\"", "/compact\""));
+        let session = scan_from(&fixture.0).unwrap().pop().unwrap();
+        assert_eq!(session.summaries, ["/compact"]);
+    }
+
+    #[test]
     fn bounded_tail_recovers_latest_workspace_prompt_and_activity() {
         let fixture = Fixture::new();
         let mut content = FIXTURE.to_string();
@@ -314,8 +358,20 @@ mod tests {
         assert!(scan_from(&fixture.0.join("missing")).unwrap().is_empty());
         let path = fixture.write(FIXTURE);
         assert!(scan_from(&path).is_err());
+        // Invalid UTF-8 is unreadable content, not a read failure.
         fs::write(&path, b"\xff\xfe").unwrap();
-        assert!(scan_from(&fixture.0).is_err());
+        assert!(scan_from(&fixture.0).unwrap().is_empty());
+        // Privileged users read through the mode bits, so the check only
+        // runs where the permission bites.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&path, FIXTURE).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&path).is_err() {
+                assert!(scan_from(&fixture.0).is_err());
+            }
+        }
     }
 
     #[test]

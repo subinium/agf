@@ -639,17 +639,24 @@ fn scanner_failure_is_not_a_successful_empty_result() {
 }
 
 #[test]
-fn eof_before_initialize_is_clean_and_wrong_first_request_fails() {
+fn eof_before_initialize_is_clean_and_request_without_metadata_is_rejected() {
     let fixture = Fixture::new();
     let mut server = fixture.server();
     let (status, stderr) = server.finish();
     assert!(status.success(), "{stderr}");
     assert!(stderr.is_empty(), "{stderr}");
+    // A request before `initialize` that lacks the 2026-07-28 request
+    // metadata is answered with a JSON-RPC error and runs no tool; the
+    // connection stays open for a proper handshake.
     let mut server = fixture.server();
     server.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let response = server.receive();
+    assert_eq!(response["id"], 1, "{response}");
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert!(response.get("result").is_none(), "{response}");
+    assert_eq!(server.initialize()["serverInfo"]["name"], "agf");
     let (status, stderr) = server.finish();
-    assert!(!status.success());
-    assert!(stderr.contains("MCP initialization failed"), "{stderr}");
+    assert!(status.success(), "{stderr}");
 }
 
 #[test]

@@ -3,9 +3,11 @@ use std::path::Path;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::scanner::prompt::{self, Prompt};
 use crate::scanner::{
     collapse_whitespace, first_line_truncated, project_name_from_path, read_head_tail,
 };
+use crate::time::parse_rfc3339_ms;
 
 const SUMMARY_MAX_CHARS: usize = 120;
 const EVENT_HEAD_BYTES: u64 = 512 * 1024;
@@ -92,12 +94,12 @@ fn parse_session(dir: &Path, session_id: String) -> Result<Option<Session>, AgfE
     let metadata_timestamp = workspace
         .get("updated_at")
         .and_then(Value::as_str)
-        .and_then(parse_timestamp)
+        .and_then(parse_rfc3339_ms)
         .or_else(|| {
             workspace
                 .get("created_at")
                 .and_then(Value::as_str)
-                .and_then(parse_timestamp)
+                .and_then(parse_rfc3339_ms)
         })
         .unwrap_or(0);
 
@@ -110,7 +112,7 @@ fn parse_session(dir: &Path, session_id: String) -> Result<Option<Session>, AgfE
                 log_path.display()
             ))
         })?;
-    let mut prompt_summaries = Vec::new();
+    let mut prompts = Vec::new();
     let mut event_title = None;
     let mut latest_ts = None;
     for line in events.head.lines().chain(events.tail.lines()) {
@@ -121,7 +123,7 @@ fn parse_session(dir: &Path, session_id: String) -> Result<Option<Session>, AgfE
             if let Some(ts) = event
                 .get("ts")
                 .and_then(Value::as_str)
-                .and_then(parse_timestamp)
+                .and_then(parse_rfc3339_ms)
             {
                 latest_ts = Some(latest_ts.map_or(ts, |current: i64| current.max(ts)));
             }
@@ -133,9 +135,9 @@ fn parse_session(dir: &Path, session_id: String) -> Result<Option<Session>, AgfE
             if event.get("type").and_then(Value::as_str) == Some("input.message")
                 && let Some(message) = event.pointer("/data/message")
                 && message.get("role").and_then(Value::as_str) == Some("user")
-                && let Some(summary) = message.get("content").and_then(extract_text)
+                && let Some(prompt) = message.get("content").and_then(extract_prompt)
             {
-                push_unique_summary(&mut prompt_summaries, &summary);
+                prompts.push(prompt);
             }
         }
     }
@@ -150,7 +152,8 @@ fn parse_session(dir: &Path, session_id: String) -> Result<Option<Session>, AgfE
     if let Some(summary) = metadata_summary {
         push_unique_summary(&mut summaries, summary);
     }
-    for summary in prompt_summaries {
+    // Slash commands only label a session that has no real prompt.
+    for summary in prompt::prefer_real(prompts) {
         push_unique_summary(&mut summaries, &summary);
     }
 
@@ -183,12 +186,6 @@ fn parse_session(dir: &Path, session_id: String) -> Result<Option<Session>, AgfE
     }))
 }
 
-fn parse_timestamp(timestamp: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .ok()
-        .map(|timestamp| timestamp.timestamp_millis())
-}
-
 fn push_unique_summary(summaries: &mut Vec<String>, summary: &str) {
     let summary = collapse_whitespace(summary);
     if !summary.is_empty() && !summaries.contains(&summary) {
@@ -196,15 +193,28 @@ fn push_unique_summary(summaries: &mut Vec<String>, summary: &str) {
     }
 }
 
-fn extract_text(value: &Value) -> Option<String> {
+fn extract_prompt(value: &Value) -> Option<Prompt> {
+    let mut parts = Vec::new();
+    collect_text_parts(value, &mut parts);
+    prompt::map_text(prompt::classify_parts(parts)?, |text| {
+        first_line_truncated(text, SUMMARY_MAX_CHARS)
+    })
+}
+
+fn collect_text_parts<'a>(value: &'a Value, parts: &mut Vec<&'a str>) {
     match value {
-        Value::String(text) => first_line_truncated(text, SUMMARY_MAX_CHARS),
-        Value::Array(items) => items.iter().find_map(extract_text),
-        Value::Object(map) => map
-            .get("text")
-            .and_then(Value::as_str)
-            .and_then(|text| first_line_truncated(text, SUMMARY_MAX_CHARS)),
-        _ => None,
+        Value::String(text) => parts.push(text),
+        Value::Array(items) => {
+            for item in items {
+                collect_text_parts(item, parts);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                parts.push(text);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -284,7 +294,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "agf-yolop-{name}-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
         root
@@ -327,6 +340,36 @@ mod tests {
         assert_eq!(session.git_branch.as_deref(), Some("feat/yolop"));
         assert_eq!(session.worktree.as_deref(), Some("example-wt"));
         assert!(session.timestamp >= 1_783_684_860_000);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parse_session_skips_commands_and_injected_context() {
+        let root = temp_root("noise");
+        let dir = write_session(&root);
+        let message = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "input.message", "ts": "2026-07-10T12:02:00Z",
+                    "session_id": SESSION_ID, "data": {"message": {"role": "user",
+                    "content": [{"type": "text", "text": text}]}}})
+            )
+        };
+        let events = dir.join("events.jsonl");
+        let mut log = fs::read_to_string(&events).unwrap();
+        log.push_str(&message("/model"));
+        log.push_str(&message("<environment_context>cwd</environment_context>"));
+        fs::write(&events, &log).unwrap();
+        let session = parse_session(&dir, SESSION_ID.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.summaries, ["add support for yolop"]);
+
+        fs::write(&events, message("/compact")).unwrap();
+        let session = parse_session(&dir, SESSION_ID.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.summaries, ["/compact"]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -397,9 +440,7 @@ mod tests {
     }
 
     fn rfc3339_ms(ts: &str) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(ts)
-            .unwrap()
-            .timestamp_millis()
+        parse_rfc3339_ms(ts).unwrap()
     }
 
     /// Regression: an `updated_at` far in the future used to win the `max()`
@@ -437,19 +478,30 @@ mod tests {
             r#"{"active_root":"/tmp/example","repo_root":"/tmp/example","title":"Still here"}"#,
         )
         .unwrap();
-        // Invalid UTF-8 makes the bounded reader fail even for privileged CI
-        // users. It must not bless metadata-only output as an authoritative scan.
-        fs::write(
-            dir.join("events.jsonl"),
-            b"\xff\xfe not utf-8 and no newline",
-        )
-        .unwrap();
+        // Invalid UTF-8 is content, not a read failure: it is decoded
+        // lossily (a torn multibyte char mid-append must not fail the agent).
+        let log = dir.join("events.jsonl");
+        fs::write(&log, b"\xff\xfe not utf-8 and no newline").unwrap();
+        let session = parse_session(&dir, SESSION_ID.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.summaries, ["Still here"]);
 
-        assert!(matches!(
-            parse_session(&dir, SESSION_ID.to_string()),
-            Err(AgfError::Io(_))
-        ));
-        assert!(matches!(scan_from(&root), Err(AgfError::Io(_))));
+        // A log that cannot be read must not bless metadata-only output as an
+        // authoritative scan. Privileged users read through the mode bits,
+        // so the check only runs where the permission bites.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&log).is_err() {
+                assert!(matches!(
+                    parse_session(&dir, SESSION_ID.to_string()),
+                    Err(AgfError::Io(_))
+                ));
+                assert!(matches!(scan_from(&root), Err(AgfError::Io(_))));
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -532,7 +584,7 @@ mod tests {
         let before: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         assert!(!before["agents"]["Yolop"].is_null());
 
-        fs::write(dir.join("events.jsonl"), b"\xff unreadable update").unwrap();
+        fs::write(dir.join("workspace.json"), b"{ unreadable update").unwrap();
         let (cached, stale) = crate::cache::load_cache();
         assert!(stale.contains(&Agent::Yolop));
         assert_eq!(cached.len(), 1);

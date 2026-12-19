@@ -41,6 +41,38 @@ class ScreenReplayTests(unittest.TestCase):
         run.output.extend(data)
         run.stream.feed(data)
 
+    def test_marked_input_ignores_idle_frames_painted_before_the_key(self):
+        rows = BEGIN + b"\x1b[2J\x1b[4;1H> PTY_A\x1b[5;1H  PTY_B" + END
+        moved = BEGIN + b"\x1b[4;1H  PTY_A\x1b[5;1H> PTY_B" + END
+        expanded = BEGIN + "\x1b[4;1H> \u25be PTY_A".encode() + END
+        for data, label, moves, change in (
+                (b"\x1b[B", "", True, moved),
+                (b"\x1b[B", "PTY_B", True, moved),
+                (b" ", "\u25be", False, expanded)):
+            with self.subTest(label=label):
+                run = self.make_run()
+                self.feed(run, rows)
+                run.send = lambda data: None
+
+                def await_change(predicate, phase, change=change):
+                    # An idle frame repeats the old marker: not the key's effect.
+                    self.feed(run, BEGIN + END)
+                    self.assertFalse(predicate(), phase)
+                    self.feed(run, change)
+                    self.assertTrue(predicate(), phase)
+
+                run.wait = await_change
+                run.marked_input(data, label, "marker follows the key", moves=moves)
+
+    def test_browse_count_anchor_ignores_counts_inside_paths(self):
+        run = self.make_run()
+        self.feed(run, BEGIN + b"\x1b[2J\x1b[2;1H Codex | p | /tmp/9123/3001" + END)
+        self.assertFalse(run.screen.matches([runtime.BROWSE_COUNT], 0))
+        self.feed(run, BEGIN + b"\x1b[2J\x1b[1;1H Codex | session 3/3 | p" + END)
+        self.assertFalse(run.screen.matches([runtime.BROWSE_COUNT], 0))
+        self.feed(run, BEGIN + b"\x1b[2J\x1b[22;3H3/3 | Name/path | Sort: time" + END)
+        self.assertTrue(run.screen.matches([runtime.BROWSE_COUNT], 0))
+
     def test_all_count_single_cell_diff_matches_current_screen(self):
         run = self.make_run()
         self.feed(run, EMPTY)
@@ -269,8 +301,8 @@ class ScreenReplayTests(unittest.TestCase):
 
     def test_standard_256_palette_resolves_slt_neutral_and_semantic_roles(self):
         for appearance, indexes in (
-                ("dark_256", (231, 250, 80, 210)),
-                ("light_256", (234, 239, 23, 124))):
+                ("dark_256", (231, 251, 80, 210)),
+                ("light_256", (234, 239, 23, 125))):
             run = self.make_run()
             for role, index in zip(("selection_text", "selection_muted", "accent", "danger"), indexes):
                 with self.subTest(appearance=appearance, role=role):

@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
+use crate::time::parse_rfc3339_ms;
 
+use super::prompt::{self, Prompt};
 use super::{collapse_whitespace, for_each_bounded_line, project_name_from_path, truncate};
 
 const MAX_V3_METADATA_BYTES: u64 = 2 * 1024 * 1024;
@@ -221,6 +223,8 @@ pub(crate) fn v3_session_id(path: &Path) -> Result<Option<String>, AgfError> {
 #[derive(Default)]
 struct V3EventInfo {
     summary: Option<String>,
+    /// First slash command, used only when no real prompt follows.
+    command: Option<String>,
     last_activity: i64,
 }
 
@@ -257,12 +261,18 @@ fn scan_v3_events(path: &Path) -> Result<V3EventInfo, AgfError> {
                 .pointer("/content")
                 .or_else(|| event.pointer("/message/content"))
                 .or_else(|| event.pointer("/data/content"));
-            info.summary = content_text(content)
-                .map(|text| collapse_whitespace(&text))
-                .filter(|text| !text.is_empty())
-                .map(|text| truncate(&text, 100));
+            match content_text(content).as_deref().and_then(prompt::classify) {
+                Some(Prompt::Real(text)) => info.summary = Some(display_summary(&text)),
+                Some(Prompt::Command(text)) => {
+                    info.command.get_or_insert_with(|| display_summary(&text));
+                }
+                None => {}
+            }
         }
     });
+    if info.summary.is_none() {
+        info.summary = info.command.take();
+    }
     if !read_ok {
         return Err(std::io::Error::other(format!(
             "failed to read Kiro v3 events {}",
@@ -288,9 +298,7 @@ fn parse_timestamp(value: Option<&Value>) -> Option<i64> {
                 timestamp
             }
         }),
-        Value::String(timestamp) => chrono::DateTime::parse_from_rfc3339(timestamp)
-            .ok()
-            .map(|timestamp| timestamp.timestamp_millis()),
+        Value::String(timestamp) => parse_rfc3339_ms(timestamp),
         _ => None,
     }
 }
@@ -318,12 +326,12 @@ fn content_text(content: Option<&Value>) -> Option<String> {
 
 fn extract_summary(value: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(value).ok()?;
-    if let Some(prompt) = parsed
+    let history = parsed
         .get("history")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find_map(|entry| {
+        .filter_map(|entry| {
             first_string(
                 entry,
                 &[
@@ -332,25 +340,32 @@ fn extract_summary(value: &str) -> Option<String> {
                     "/user/Prompt/prompt",
                 ],
             )
-        })
-    {
-        let normalized = collapse_whitespace(prompt);
-        if !normalized.is_empty() {
-            return Some(truncate(&normalized, 100));
+            .map(str::to_string)
+        });
+    let messages = parsed
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|message| content_text(message.get("content")));
+    // History prompts first, then legacy messages; within each the first
+    // real prompt wins and a slash command is only the fallback.
+    let mut command = None;
+    for text in history.chain(messages) {
+        match prompt::classify(&text) {
+            Some(Prompt::Real(text)) => return Some(display_summary(&text)),
+            Some(Prompt::Command(text)) => {
+                command.get_or_insert_with(|| display_summary(&text));
+            }
+            None => {}
         }
     }
-    let messages = parsed.get("messages").and_then(Value::as_array)?;
-    for message in messages {
-        if message.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        let text = content_text(message.get("content"))?;
-        let normalized = collapse_whitespace(&text);
-        if !normalized.is_empty() {
-            return Some(truncate(&normalized, 100));
-        }
-    }
-    None
+    command
+}
+
+fn display_summary(text: &str) -> String {
+    truncate(&collapse_whitespace(text), 100)
 }
 
 #[cfg(test)]
@@ -384,6 +399,18 @@ mod tests {
         let sessions = scan_v2(&db).unwrap();
         assert_eq!(sessions.len(), 2);
         assert_ne!(sessions[0].session_id, sessions[1].session_id);
+    }
+
+    #[test]
+    fn v2_summary_skips_commands_and_injected_context() {
+        let value = r#"{"history":[
+            {"user":{"content":{"Prompt":{"prompt":"/model"}}}},
+            {"user":{"content":{"Prompt":{"prompt":"<environment_context>cwd</environment_context>"}}}},
+            {"user":{"content":{"Prompt":{"prompt":"real ask"}}}}
+        ]}"#;
+        assert_eq!(extract_summary(value).as_deref(), Some("real ask"));
+        let value = r#"{"history":[{"user":{"content":{"Prompt":{"prompt":"/tools"}}}}]}"#;
+        assert_eq!(extract_summary(value).as_deref(), Some("/tools"));
     }
 
     #[test]

@@ -2,6 +2,96 @@
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-19
+
+### Added
+
+- Session discovery and exact resume for eight more agents, 24 in all: Goose,
+  GitHub Copilot CLI, Augment Auggie, Kilo Code, Cline, Crush, Mistral Vibe and
+  Factory Droid. Stores are opened read-only (SQLite with `query_only`,
+  tolerating a live WAL); every documented storage override is honored and
+  frozen into resume plans. Subagent, scheduled and archived sessions are
+  marked non-interactive, and sessions an agent imported from another agent are
+  skipped so they are not listed twice. Direct deletion stays disabled for all
+  eight. They appear in the TUI, JSON CLI, capabilities and MCP provider catalog.
+- Browse: PgUp/PgDn move by a page and Ctrl+Home/Ctrl+End jump to the first or
+  last session. Home/End and Left/Right still move the search caret.
+- Grouped view: Right expands a project (and on an expanded project moves to its
+  first session); Left collapses it or returns from a session to its project.
+- Menus and session details: Left or Backspace goes back and Right selects;
+  Help closes with Left or Backspace, and the delete confirmation goes back with
+  Backspace (its arrows switch between Yes and No). Menus wrap at the ends with
+  Up/Down, Tab and j/k.
+- `agf watch`: Ctrl+P/N, PgUp/PgDn, Home/End and the mouse wheel.
+
+### Changed
+
+- Upgrade SuperLightTUI from 0.25 to 0.27. The search field keeps Enter and
+  Up/Down for list navigation under SuperLightTUI's text-entry key ownership.
+- Raise the minimum Rust version from 1.88 to 1.89, required by `rusqlite` 0.41+,
+  the first release that bundles a fixed SQLite (see Security).
+- Session summaries skip text an agent injected rather than typed: Codex IDE
+  context and `AGENTS.md` blocks, environment and instruction tags, escaped
+  leading whitespace; Claude Code slash-command wrappers, local-command output,
+  caveats, compaction and interruption markers; Cursor, Antigravity and Gemini
+  context blocks. A command such as `/exit` labels a session only when it has no
+  real prompt.
+- Searching is faster on large session lists: with 100,000 sessions an idle
+  frame takes 0.2-0.6 ms instead of 14-20 ms, a keystroke 42 ms instead of
+  175 ms, and Backspace about 1.5 ms instead of 124-258 ms. Typing no longer
+  allocates per session, and match highlights are computed only for visible rows.
+- Scanning is faster and lighter: on an 80,000-session store a cold scan uses
+  less than half the memory (221 MB to 97 MB) and a warm start about a third
+  (194 MB to 72 MB). The session cache is no longer rewritten on every launch
+  when nothing changed, and is written by streaming instead of building the
+  whole file in memory.
+- Counts such as "All (N)" and "n/N" count only the sessions that are shown;
+  Tab skips agents whose sessions are all hidden.
+- Group headers show project paths with `~`; the pointer, agent and time
+  columns stay aligned; action menus fit a 40x12 terminal.
+- On 256-color terminals, agent names keep their hue on light backgrounds.
+- Dependencies: `chrono`, which is unmaintained (RUSTSEC-2026-0543), is
+  replaced by `jiff`, which `rmcp` already used; timestamps parse exactly as
+  before, checked against chrono on 3 million generated strings. `rayon` and the
+  runtime use of `url` are removed (Antigravity workspace URIs are converted by
+  a stricter built-in parser), and `nucleo` is replaced by `nucleo-matcher`.
+  The build links 34 fewer crates on Linux and macOS (162 to 128) and 26 fewer
+  on Windows. The binary grows about 3%, because jiff's time-zone code is now
+  linked.
+- MCP: with `rmcp` 3.16 the server also accepts the stateless `2026-07-28`
+  lifecycle's requests. A request sent before `initialize` without that
+  lifecycle's metadata now gets a JSON-RPC `-32602` error and the connection
+  stays open; it used to end the server.
+
+### Security
+
+- Update the bundled SQLite to 3.54 through `rusqlite` 0.44 (RUSTSEC-2026-0459,
+  CVE-2026-119375: reading a database with a crafted `-wal` file could return
+  uninitialized memory). agf opens other programs' databases and their WAL
+  files, so this applies to it.
+- Update `rmcp` to 3.16 (RUSTSEC-2026-0457, -0461, -0462), `serde_json` to
+  1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `tokio` past RUSTSEC-2026-0386 and
+  the yanked `pin-project-lite` 0.2.17; `url` (now test-only) to 2.5.9.
+
+- PowerShell resume and `cd` commands now also double the typographic single
+  quotes U+2018 to U+201B, which PowerShell treats as `'`. A session id or
+  project path containing one could end the quoted string and run the rest as
+  a command on Windows.
+
+### Fixed
+
+- Antigravity: reject Windows network-share hosts that a URL parser would
+  rewrite (internationalized, punycode, shorthand or hex IPv4), and hosts
+  starting with a dot (`file://./pipe/x` would become a device path), instead
+  of resuming in a rewritten path.
+- Read small session files that contain invalid UTF-8, such as a log whose
+  last write stopped mid-character, the same way as large ones (invalid bytes
+  replaced) instead of skipping them.
+- An empty `-wal` file that SQLite leaves behind no longer counts as a change to
+  a provider's store, so it no longer triggers a rescan on the next launch.
+- Make the terminal test harness wait for the expected screen instead of a
+  fixed delay, which made theme tests fail intermittently under load.
+
 ## [0.17.0] - 2026-10-01
 
 ### Added

@@ -162,7 +162,7 @@ fn print_text(out: &mut impl Write, sessions: &[Session]) -> io::Result<()> {
     }
 
     // Activity timeline
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::time::now_ms();
     let activity = activity_counts(sessions, now);
 
     writeln!(out)?;
@@ -213,7 +213,7 @@ fn print_json(out: &mut impl Write, sessions: &[Session]) -> io::Result<()> {
         *by_project.entry(s.project_name.clone()).or_insert(0) += 1;
     }
 
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::time::now_ms();
     let activity = activity_counts(sessions, now);
 
     let json = serde_json::json!({
