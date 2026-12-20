@@ -1,26 +1,26 @@
 class Agf < Formula
   desc "Find, search, and resume local AI coding-agent sessions"
   homepage "https://github.com/subinium/agf"
-  version "0.18.0"
+  version "0.18.1"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/subinium/agf/releases/download/v#{version}/agf-aarch64-apple-darwin.tar.gz"
-      sha256 "40525008d95a29649ec93c6ee837ec16cb76bd40620629105478a6206c1fb219"
+      sha256 "13469dfa65b2c4dd3f5e38e1181147afc5471661bf11c6c3ef22a2b3892c912f"
     else
       url "https://github.com/subinium/agf/releases/download/v#{version}/agf-x86_64-apple-darwin.tar.gz"
-      sha256 "068064606bfbf7c9baad234a9a6c0a4e3dfd9304d99e603beecb11493ab7ef24"
+      sha256 "075c866e78af4759e9c28942f722ff35ad4b0eecb5643175aa421cec83b3770f"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/subinium/agf/releases/download/v#{version}/agf-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "7f51937d4c451d45f952d8a83229639769e12b131b22e11b0de6c70e6409605b"
+      sha256 "7ecb52f7da97df41a7d0018082d116c6c82b81028684dff04c2680b285f816e9"
     else
       url "https://github.com/subinium/agf/releases/download/v#{version}/agf-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "32ce6cba9597e3912c3ab69d15b69025171912c227d4cc6b1b75abb6db90e250"
+      sha256 "5031b3e7c737b478d681dc03ca2cf02c3f7c0c54e6bfd57821f2cf9be7885e45"
     end
   end
 
