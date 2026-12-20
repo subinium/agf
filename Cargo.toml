@@ -1,6 +1,6 @@
 [package]
 name = "agf"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2024"
 # 1.89 = rusqlite 0.41+, the first release bundling SQLite 3.54 (RUSTSEC-2026-0459).
 rust-version = "1.89"
@@ -12,7 +12,7 @@ categories = ["command-line-utilities"]
 readme = "README.md"
 
 [dependencies]
-superlighttui = "0.27.0"
+superlighttui = "0.27.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 0.44 bundles SQLite 3.54+, which fixes CVE-2026-119375 (WAL page-size mismatch).

@@ -540,6 +540,32 @@ pub fn rovo_sessions_dir() -> Result<PathBuf, AgfError> {
     Ok(home_dir()?.join(".rovo/sessions"))
 }
 
+fn rovo_sources() -> Vec<PathBuf> {
+    rovo_sessions_dir()
+        .map(|root| rovo_sources_from(&root))
+        .unwrap_or_default()
+}
+
+/// Each Rovo session folder's `metadata.json` and `session_context.json`,
+/// the only files the scanner reads or stats. A non-existent marker keeps
+/// the root in the fingerprint without walking the transcripts and other
+/// state a session folder holds.
+fn rovo_sources_from(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut sources = vec![root.join(".agf-session-root")];
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return sources;
+    };
+    for entry in entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+    {
+        let dir = entry.path();
+        sources.push(dir.join("metadata.json"));
+        sources.push(dir.join("session_context.json"));
+    }
+    sources
+}
+
 /// Muse uses the XDG layout even on macOS, not Library/Application Support.
 pub fn muse_data_dir() -> Result<PathBuf, AgfError> {
     if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
@@ -944,7 +970,7 @@ pub fn data_sources(agent: Agent) -> Vec<PathBuf> {
         Agent::Crush => crush_sources(),
         Agent::Vibe => vibe_sources(),
         Agent::Droid => droid_sessions_dir().map(|d| vec![d]).unwrap_or_default(),
-        Agent::Rovo => rovo_sessions_dir().map(|d| vec![d]).unwrap_or_default(),
+        Agent::Rovo => rovo_sources(),
         Agent::Cline => cline_db_dir()
             .map(|dir| sqlite_sources(dir.join("sessions.db")))
             .unwrap_or_default(),
@@ -1283,6 +1309,28 @@ pub fn installed_agents() -> Vec<Agent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rovo_sources_list_only_the_files_the_scanner_reads() {
+        let root = crate::scanner::store_util::test_support::TempDir::new("rovo-sources");
+        let session = root.path().join("4d916254-3f13-498f-8b5f-a26226bab82e");
+        std::fs::create_dir_all(session.join("checkpoints")).unwrap();
+        std::fs::write(root.path().join("index.json"), "{}").unwrap();
+        let mut sources = rovo_sources_from(root.path());
+        sources.sort();
+        assert_eq!(
+            sources,
+            [
+                root.path().join(".agf-session-root"),
+                session.join("metadata.json"),
+                session.join("session_context.json"),
+            ]
+        );
+        assert_eq!(
+            rovo_sources_from(&root.path().join("missing")),
+            [root.path().join("missing/.agf-session-root")]
+        );
+    }
 
     struct CompatFixture(PathBuf);
 

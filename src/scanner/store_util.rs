@@ -1,5 +1,5 @@
 //! Read-only helpers shared by the SQLite / JSON metadata scanners (Goose,
-//! Copilot, Kilo, Cline, Crush, Vibe, Droid).
+//! Copilot, Kilo, Cline, Crush, Vibe, Droid, Rovo).
 //!
 //! Every provider store here is owned by a process that may be writing it
 //! while AGF scans, so connections are read-only, query-only and short-lived,

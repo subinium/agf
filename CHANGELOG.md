@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-20
+
+### Added
+
+- Rovo CLI, the 25th agent: `--agent rovo` lists the standalone Rovo CLI's
+  sessions from `~/.rovo/sessions` by title and workspace and resumes one with
+  `rovo run --restore <id>` in its recorded workspace. Only the small
+  `metadata.json` is read; the conversation snapshot is checked for presence
+  and modification time and never opened. Deletion stays with Rovo CLI, and
+  legacy `~/.rovodev` stores are not scanned. Contributed by @sraizada42 (#101).
+
+### Security
+
+- Resuming a session from the fish wrapper could run commands hidden in its
+  project path. The wrapper evals agf's POSIX-quoted command, and fish reads
+  `\'` as an escaped quote even inside single quotes, so a directory named
+  like `x\'; cmd; #` ended the quote and ran `cmd`. Backslashes are now written
+  outside the quotes, which reads the same in fish and in POSIX shells. bash,
+  zsh and PowerShell were not affected.
+
+### Changed
+
+- SuperLightTUI 0.27.1: an unchanged frame writes nothing to the terminal, and
+  a `kill -TSTP` from outside suspends cleanly between frames.
+- The Rovo cache fingerprint covers only the two files the scanner reads in
+  each session folder, not everything Rovo keeps there.
+
 ## [0.18.0] - 2026-12-19
 
 ### Added

@@ -449,7 +449,7 @@ agf setup
 
 `agf` works best with agents that store resumable sessions locally.
 
-Direct deletion is intentionally disabled for Prime Agent, Grok Build, Kimi Code, Qwen Code, Gemini, Antigravity, Muse Code, Goose, GitHub Copilot CLI, Auggie, Kilo Code, Cline, Crush, Mistral Vibe, and Factory Droid. Their native pickers coordinate active sessions, secondary indexes, or session sidecar/subagent artifacts; deleting only the visible file from AGF could leave corrupted or stale upstream state. For Antigravity, use the deletion action in `agy`'s `/resume` picker.
+Direct deletion is intentionally disabled for Prime Agent, Grok Build, Kimi Code, Qwen Code, Gemini, Antigravity, Muse Code, Goose, GitHub Copilot CLI, Auggie, Kilo Code, Cline, Crush, Mistral Vibe, Factory Droid, and Rovo CLI. Their native pickers coordinate active sessions, secondary indexes, or session sidecar/subagent artifacts; deleting only the visible file from AGF could leave corrupted or stale upstream state. For Antigravity, use the deletion action in `agy`'s `/resume` picker.
 
 JSON API and MCP metadata can contain private or untrusted text. Summaries are
 opt-in, and project scope limits returned records rather than providing an OS

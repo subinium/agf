@@ -31,6 +31,8 @@ FRAME_END = b"\x1b[?2026l"
 HANDOFF = b"AGF_PTY_SYNTHETIC_HANDOFF"
 EXITED = b"AGF_PTY_CHILD_EXITED"
 STEP_TIMEOUT = 8.0
+# Time a TUI gets to act on input it has read when no frame can confirm it.
+INPUT_SETTLE = 0.3
 OUTPUT_LIMIT = 2 * 1024 * 1024
 # SLT 0.27 maps RGB to the nearest xterm-256 entry, cube or grey ramp
 # (standard xterm values): page 181b1d -> 234 #1c1c1c and f5f7f7 -> 255
@@ -189,6 +191,11 @@ class FrameScreen(pyte.Screen):
         super().erase_in_display(how, *args, **kwargs)
         if how in (2, 3):
             self._needs_redraw = False
+
+    @property
+    def frame_open(self):
+        """A synchronized frame has started and not finished."""
+        return self._frame_open
 
     def matches(self, anchors, after_serial):
         if self.completed is None:
@@ -618,14 +625,17 @@ class PtyRun:
                     if pattern == background_query:
                         self.background_replies += 1
 
-    def wait(self, predicate, phase):
+    def wait(self, predicate, phase, poll=None):
+        """Read output until ``predicate`` holds. ``poll`` rechecks it at
+        least that often (seconds) for predicates that do not wait on output."""
         self.phase = phase
         deadline = time.monotonic() + STEP_TIMEOUT
         while not predicate():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AssertionError("{} timed out; exit={}".format(phase, self.process.poll()))
-            readable, _, _ = select.select([self.master], [], [], remaining)
+            timeout = remaining if poll is None else min(remaining, poll)
+            readable, _, _ = select.select([self.master], [], [], timeout)
             if not readable:
                 continue
             try:
@@ -663,6 +673,26 @@ class PtyRun:
         after = self.mark_frame()
         self.send(data)
         self.frame(anchors, after, phase)
+
+    def unread_input(self):
+        """Bytes sent to the TUI that it has not read from the terminal yet."""
+        return struct.unpack("i", fcntl.ioctl(self.slave, termios.FIONREAD, b"\0\0\0\0"))[0]
+
+    def input_unchanged(self, data, anchors, phase):
+        """Send input that must leave the screen as it is.
+
+        SLT 0.27.1 and later write nothing for a frame that changes nothing,
+        so no new frame marks that such input was handled. Wait until the TUI
+        has read every byte, give it INPUT_SETTLE to act on them, then check
+        that the last completed frame still shows ``anchors``. The step after
+        this one waits for a real change, which a late reaction would upset.
+        """
+        self.send(data)
+        self.wait(lambda: self.unread_input() == 0, phase + " (input read)", poll=0.01)
+        settled = time.monotonic() + INPUT_SETTLE
+        self.wait(lambda: time.monotonic() >= settled and not self.screen.frame_open, phase, poll=0.02)
+        assert self.screen.matches(anchors, 0), "{}: screen changed:\n{}".format(
+            phase, self.screen.completed[3] if self.screen.completed else "<no completed frame>")
 
     def selected_input(self, data, label, phase):
         after = self.mark_frame()
@@ -1224,7 +1254,7 @@ def verify_ui_case(case, run, fixture):
         run.assert_absent("Resize terminal")
         run.resize(20, 7, ["Resize terminal"], rule=False)
         run.footer(["Esc"])
-        run.input_frame(b"\r", ["Resize terminal"], "undersized viewport cannot activate hidden actions")
+        run.input_unchanged(b"\r", ["Resize terminal"], "undersized viewport cannot activate hidden actions")
         run.assert_absent("Resume Session")
         run.resize(120, 12, [BROWSE_COUNT])
         run.input_frame(F1, ["Help & Settings"], "inspect wide Help binding labels")
@@ -1350,7 +1380,7 @@ def run_tui_case(case, executable, fixture, binary_hash, baseline, capture_cells
             mode_label = "plan (read-only)" if plan else "accept-edits" if antigravity else "acceptEdits"
             if antigravity:
                 run.input_frame(b"\x04", ["DELETE MODE", "0 selected"], "Antigravity bulk delete mode")
-                run.input_frame(b" \r", ["DELETE MODE", "0 selected"], "native-managed store cannot be selected for deletion")
+                run.input_unchanged(b" \r", ["DELETE MODE", "0 selected"], "native-managed store cannot be selected for deletion")
                 run.assert_absent("[x]")
                 run.input_frame(b"\x1b", ["All (1)", "PTY_FIXTURE_ONLY"], "Escape cancels bulk delete")
             after = run.mark_frame()
@@ -1398,7 +1428,7 @@ def run_tui_case(case, executable, fixture, binary_hash, baseline, capture_cells
                 run.selected_input(b"\x1b[<65;5;5M", "PTY_ROW_{:02}".format(i), "mouse wheel selects next session")
             run.resize(80, 12, ["PTY_ROW_19", "20/20"])
             run.selected_input(b"\x1b[<64;5;5M", "PTY_ROW_18", "mouse wheel up after resize")
-            run.input_frame(b"\x1b[<0;2;12M\x1b[<0;2;12m", ["All (20)", "20/20"], "footer click is not a session")
+            run.input_unchanged(b"\x1b[<0;2;12M\x1b[<0;2;12m", ["All (20)", "20/20"], "footer click is not a session")
             run.assert_absent("Resume Session")
             top_row = run.screen.completed[3].splitlines()[3]
             target = re.search(r"PTY_ROW_\d+", top_row).group()
@@ -1415,7 +1445,7 @@ def run_tui_case(case, executable, fixture, binary_hash, baseline, capture_cells
             run.selected_input(b"\t", "1) Claude Code", "provider menu wraps forward")
             run.selected_input(b"\x1b[Z", "16) Muse Code", "provider menu wraps backward")
             run.input_frame(b"\r", ["Select mode for Muse Code", "default"], "new Muse Code mode picker")
-            run.input_frame(b"\x1b[200~inactive\x1b[201~", ["Select mode for Muse Code"], "inactive search ignores paste")
+            run.input_unchanged(b"\x1b[200~inactive\x1b[201~", ["Select mode for Muse Code"], "inactive search ignores paste")
             for anchors in (["New session in"], ["Resume Session"], ["All (20)", "20/20"]):
                 run.input_frame(b"\x1b", anchors, "Escape restores previous mode")
             run.input_frame(b"\tPTY_ROW_", ["Claude Code (20)", "PTY_ROW_", "19/20"], "Tab plus typing after returning to browse")
