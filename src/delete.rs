@@ -152,7 +152,7 @@ fn delete_agent_sessions(agent: Agent, ids: &HashSet<&str>) -> Result<HashSet<St
         )),
         Agent::Rovo => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Use Rovo CLI to delete a session and its associated files",
+            "Rovo CLI deletion is disabled: delete sessions in Rovo CLI, which owns the session folder and its files",
         )),
         Agent::Goose => Err(io::Error::new(
             io::ErrorKind::Unsupported,

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agf"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1224,9 +1224,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "superlighttui"
-version = "0.27.0"
+version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f8e75e3915bc8ac5bc332c4adc1d70f8ed788ac7c1808574d24878efdec14f"
+checksum = "6a4518dfae62520cdd0b1d811e953a17e57766d6b0e6a0736c11582d2715b1f8"
 dependencies = [
  "compact_str",
  "crossterm",

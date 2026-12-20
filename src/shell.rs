@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 /// for bash/zsh/fish users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandShell {
+    /// sh, bash and zsh, and fish, whose wrapper evals the same text.
     Posix,
     PowerShell,
 }
@@ -64,14 +65,32 @@ impl CommandShell {
     /// Escape a string so it can be interpolated into a single-quoted
     /// literal for this shell.
     ///
-    /// POSIX: `'...'` with embedded `'` written as `'\''`.
+    /// POSIX: `'...'` with embedded `'` written as `'\''` and `\` as `'\\'`,
+    /// so the fish wrapper, which evals the same text, reads it unchanged.
     /// PowerShell: `'...'` with every embedded single quote doubled. PowerShell
     /// also ends a single-quoted string at the typographic quotes U+2018,
     /// U+2019, U+201A and U+201B, and reads any of them doubled as that one
     /// character, so they are doubled too.
     pub fn quote(&self, s: &str) -> String {
         match self {
-            Self::Posix => format!("'{}'", s.replace('\'', "'\\''")),
+            Self::Posix => {
+                // The fish wrapper evals this same text, and fish reads `\\`
+                // and `\'` as escapes even inside single quotes: `x\'; cmd`
+                // would end the quote and run `cmd`. A backslash therefore
+                // goes outside the quotes, where both fish and POSIX shells
+                // read `\\` as one backslash.
+                let mut quoted = String::with_capacity(s.len() + 2);
+                quoted.push('\'');
+                for c in s.chars() {
+                    match c {
+                        '\'' => quoted.push_str("'\\''"),
+                        '\\' => quoted.push_str("'\\\\'"),
+                        _ => quoted.push(c),
+                    }
+                }
+                quoted.push('\'');
+                quoted
+            }
             Self::PowerShell => {
                 let mut quoted = String::with_capacity(s.len() + 2);
                 quoted.push('\'');
@@ -579,6 +598,63 @@ mod tests {
         assert_eq!(shell.quote("\u{201c}a\"$b`c"), "'\u{201c}a\"$b`c'");
         // POSIX single quotes end only at ASCII '.
         assert_eq!(CommandShell::Posix.quote("x\u{2019}"), "'x\u{2019}'");
+    }
+
+    /// Strings that end a single-quoted word early in one of the shells
+    /// that eval agf's POSIX quoting.
+    #[cfg(unix)]
+    const HOSTILE: &[&str] = &[
+        r"x\'; touch PWNED; #",
+        r"x\\'; touch PWNED; #",
+        r"trailing\",
+        r"\\server\share\it's",
+        "it's $(touch PWNED) `touch PWNED` \"q\" & | ; *",
+        "",
+    ];
+
+    #[test]
+    fn posix_quote_keeps_backslashes_outside_the_quotes() {
+        let shell = CommandShell::Posix;
+        assert_eq!(shell.quote("plain path"), "'plain path'");
+        assert_eq!(shell.quote("it's"), r"'it'\''s'");
+        assert_eq!(shell.quote(r"x\'y"), r"'x'\\''\''y'");
+        assert_eq!(shell.quote(r"a\b"), r"'a'\\'b'");
+    }
+
+    /// Run `printf %s <quoted>` in `shell` and return what it printed.
+    #[cfg(unix)]
+    fn echo_through(shell: &str, args: &[&str], value: &str) -> String {
+        let script = format!("printf %s {}", CommandShell::Posix.quote(value));
+        let output = std::process::Command::new(shell)
+            .args(args)
+            .arg(script)
+            .current_dir(std::env::temp_dir())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_quote_round_trips_through_sh() {
+        for value in HOSTILE {
+            assert_eq!(echo_through("sh", &["-c"], value), *value);
+        }
+    }
+
+    /// The fish wrapper evals the POSIX text. Set `AGF_TEST_FISH` to a fish
+    /// binary to run this; fish is not on the CI runners.
+    #[cfg(unix)]
+    #[test]
+    fn posix_quote_round_trips_through_fish() {
+        let Some(fish) = std::env::var_os("AGF_TEST_FISH") else {
+            return;
+        };
+        let fish = fish.to_str().unwrap();
+        for value in HOSTILE {
+            assert_eq!(echo_through(fish, &["--no-config", "-c"], value), *value);
+        }
     }
 
     #[test]
