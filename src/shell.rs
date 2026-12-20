@@ -602,6 +602,7 @@ mod tests {
 
     /// Strings that end a single-quoted word early in one of the shells
     /// that eval agf's POSIX quoting.
+    #[cfg(unix)]
     const HOSTILE: &[&str] = &[
         r"x\'; touch PWNED; #",
         r"x\\'; touch PWNED; #",
