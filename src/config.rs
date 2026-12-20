@@ -536,6 +536,10 @@ pub fn droid_sessions_dir() -> Result<PathBuf, AgfError> {
     Ok(base.join(".factory").join("sessions"))
 }
 
+pub fn rovo_sessions_dir() -> Result<PathBuf, AgfError> {
+    Ok(home_dir()?.join(".rovo/sessions"))
+}
+
 /// Muse uses the XDG layout even on macOS, not Library/Application Support.
 pub fn muse_data_dir() -> Result<PathBuf, AgfError> {
     if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
@@ -940,6 +944,7 @@ pub fn data_sources(agent: Agent) -> Vec<PathBuf> {
         Agent::Crush => crush_sources(),
         Agent::Vibe => vibe_sources(),
         Agent::Droid => droid_sessions_dir().map(|d| vec![d]).unwrap_or_default(),
+        Agent::Rovo => rovo_sessions_dir().map(|d| vec![d]).unwrap_or_default(),
         Agent::Cline => cline_db_dir()
             .map(|dir| sqlite_sources(dir.join("sessions.db")))
             .unwrap_or_default(),

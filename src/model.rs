@@ -39,6 +39,7 @@ pub enum Agent {
     Crush,
     Vibe,
     Droid,
+    Rovo,
 }
 
 impl fmt::Display for Agent {
@@ -68,6 +69,7 @@ impl fmt::Display for Agent {
             Agent::Crush => write!(f, "Crush"),
             Agent::Vibe => write!(f, "Mistral Vibe"),
             Agent::Droid => write!(f, "Factory Droid"),
+            Agent::Rovo => write!(f, "Rovo CLI"),
         }
     }
 }
@@ -99,6 +101,7 @@ impl Agent {
             Agent::Crush => (107, 80, 255),      // #6B50FF Charm purple
             Agent::Vibe => (250, 82, 15),        // #FA520F Mistral orange
             Agent::Droid => (217, 70, 239),      // #D946EF fuchsia
+            Agent::Rovo => (24, 104, 219),       // #1868DB Atlassian blue
         }
     }
 
@@ -128,6 +131,7 @@ impl Agent {
             Agent::Crush,
             Agent::Vibe,
             Agent::Droid,
+            Agent::Rovo,
         ]
     }
 
@@ -158,6 +162,7 @@ impl Agent {
             Agent::Crush => "crush",
             Agent::Vibe => "vibe",
             Agent::Droid => "droid",
+            Agent::Rovo => "rovo",
         }
     }
 
@@ -198,6 +203,7 @@ impl Agent {
             Agent::Kimi | Agent::Pi | Agent::Yolop | Agent::Auggie => &["--session"],
             Agent::OpenCode | Agent::Kilo | Agent::Crush => &["-s"],
             Agent::Kiro => &["chat", "--resume-id"],
+            Agent::Rovo => &["run", "--restore"],
             Agent::Antigravity => &["--conversation"],
             Agent::Goose => &["session", "--resume", "--session-id"],
             Agent::Cline => &["--id"],
@@ -301,6 +307,7 @@ impl Agent {
         match self {
             Agent::Kiro => "kiro-cli chat",
             Agent::Goose => "goose session",
+            Agent::Rovo => "rovo run",
             _ => self.cli_name(),
         }
     }
@@ -342,6 +349,7 @@ impl Agent {
             Agent::Crush => "crush",
             Agent::Vibe => "vibe",
             Agent::Droid => "droid",
+            Agent::Rovo => "rovo",
         }
     }
 
@@ -372,6 +380,7 @@ impl Agent {
             "crush" | "charm-crush" => Some(Agent::Crush),
             "vibe" | "mistral-vibe" | "mistral" => Some(Agent::Vibe),
             "droid" | "factory" | "factory-droid" => Some(Agent::Droid),
+            "rovo" | "rovo-cli" => Some(Agent::Rovo),
             _ => None,
         }
     }
@@ -394,6 +403,7 @@ impl Agent {
                 | Agent::Crush
                 | Agent::Vibe
                 | Agent::Droid
+                | Agent::Rovo
         )
     }
 }
@@ -743,6 +753,20 @@ mod tests {
                 "omp"
             ),
             "omp --resume '019e14f4-c9a5-76dc-b7b6-0613e602a620'"
+        );
+    }
+
+    #[test]
+    fn rovo_runs_the_standalone_cli_and_quotes_the_selected_id() {
+        assert_eq!(Agent::parse("Rovo CLI"), Some(Agent::Rovo));
+        assert_eq!(Agent::Rovo.new_session_cmd(), "rovo run");
+        assert_eq!(
+            Agent::Rovo.resume_cmd_with_program("a'b", &CommandShell::Posix, "rovo"),
+            r#"rovo run --restore 'a'\''b'"#
+        );
+        assert_eq!(
+            Agent::Rovo.resume_cmd_with_program("a'b", &CommandShell::PowerShell, "rovo"),
+            "rovo run --restore 'a''b'"
         );
     }
 

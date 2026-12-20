@@ -9,7 +9,7 @@ use crate::error::AgfError;
 use crate::model::{Agent, Session};
 
 use super::prompt::{self, Prompt};
-use super::{collapse_whitespace, project_name_from_path, truncate};
+use super::{collapse_whitespace, is_valid_uuid, project_name_from_path, truncate};
 
 const MAX_SUMMARY_CHARS: usize = 160;
 const HEAD_LOG_BYTES: u64 = 128 * 1024;
@@ -538,17 +538,6 @@ fn strict_percent_decode(s: &str) -> Option<String> {
     }
     let decoded = String::from_utf8(bytes).ok()?;
     (!decoded.chars().any(|c| c.is_control() || c == '\\')).then_some(decoded)
-}
-
-fn is_valid_uuid(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
 }
 
 fn parse_timestamp(s: &str) -> i64 {

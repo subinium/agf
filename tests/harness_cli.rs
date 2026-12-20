@@ -527,6 +527,42 @@ fn droid_reads_nested_and_flat_session_files() {
     assert_eq!(plan["cwd"], json!(project));
 }
 
+// Windows resolves the profile independently of HOME and USERPROFILE.
+#[cfg(unix)]
+#[test]
+fn rovo_uses_metadata_and_restores_the_selected_workspace() {
+    let fixture = Fixture::new("rovo");
+    let project = fixture.project("Rovo's project");
+    let id = "cdef0123-4567-489a-bcde-0123456789ab";
+    let dir = fixture.home.join(".rovo/sessions").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let meta = dir.join("metadata.json");
+    let snapshot = dir.join("session_context.json");
+    let metadata = json!({"workspace_path": project, "title": "Check migrations"}).to_string();
+    let context =
+        json!({"id": id, "prompts": ["private prompt"], "message_history": []}).to_string();
+    fs::write(&meta, &metadata).unwrap();
+    fs::write(&snapshot, &context).unwrap();
+
+    let sessions = fixture.sessions(&[], "rovo");
+    assert_eq!(ids(&sessions), [id]);
+    assert_eq!(sessions[0]["summaries"], json!(["Check migrations"]));
+    assert!(!sessions[0].to_string().contains("private prompt"));
+    let plan = fixture.plan(&[], "rovo", id, None);
+    assert_eq!(plan["args"], json!(["run", "--restore", id]));
+    assert_eq!(plan["cwd"], project);
+    assert_eq!(fs::read_to_string(&meta).unwrap(), metadata);
+    assert_eq!(fs::read_to_string(&snapshot).unwrap(), context);
+
+    fs::write(&meta, metadata.replace("Check migrations", "New title")).unwrap();
+    assert_eq!(
+        fixture.sessions(&[], "rovo")[0]["summaries"],
+        json!(["New title"])
+    );
+    fs::remove_file(snapshot).unwrap();
+    assert!(fixture.sessions(&[], "rovo").is_empty());
+}
+
 #[test]
 fn new_providers_are_listed_in_capabilities() {
     let fixture = Fixture::new("capabilities");
@@ -541,6 +577,7 @@ fn new_providers_are_listed_in_capabilities() {
         ("crush", "Crush", "crush"),
         ("vibe", "Mistral Vibe", "vibe"),
         ("droid", "Factory Droid", "droid"),
+        ("rovo", "Rovo CLI", "rovo"),
     ] {
         let provider = providers
             .iter()
