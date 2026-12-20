@@ -9,7 +9,7 @@
 
 `agf` is a local-first fuzzy finder for AI coding-agent sessions.
 Search the sessions your terminal agents already keep locally, then resume the right one in a keystroke.
-Browse sessions from **24 agents**, including **Muse Code**, Claude Code, Codex,
+Browse sessions from **25 agents**, including **Muse Code**, Claude Code, Codex,
 GitHub Copilot CLI, Goose, Antigravity, Grok Build, Kimi Code, Qwen Code, Gemini,
 Cursor CLI, Cline, and Kilo Code.
 
@@ -120,6 +120,7 @@ Then you either dig through history files or start over.
 | [Crush](https://github.com/charmbracelet/crush) | `crush -s <id>` | `~/.local/share/crush/projects.json` + each project's `.crush/crush.db` |
 | [Mistral Vibe](https://github.com/mistralai/mistral-vibe) | `vibe --resume <id>` | `~/.vibe/logs/session/unified/<id>/meta.json` |
 | [Factory Droid](https://docs.factory.ai/cli/getting-started/overview) | `droid --resume <id>` | `~/.factory/sessions/<cwd>/<id>.jsonl` |
+| [Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta/p1) | `rovo run --restore <id>` | `~/.rovo/sessions/<uuid>/metadata.json` |
 
 <details>
 <summary>Full session storage paths</summary>
@@ -150,6 +151,7 @@ Then you either dig through history files or start over.
 | Crush | JSON + SQLite | `${XDG_DATA_HOME:-~/.local/share}/crush/projects.json` (`%LOCALAPPDATA%\crush\` on Windows) lists each project's `<data_dir>/crush.db` |
 | Mistral Vibe | JSON | `~/.vibe/logs/session/unified/<id>/meta.json` (legacy 2.x `session_*` folders are skipped) |
 | Factory Droid | JSONL | `~/.factory/sessions/<encoded-cwd>/<id>.jsonl`, or flat `~/.factory/sessions/<id>.jsonl` before 0.26.7 |
+| Rovo CLI | JSON | `~/.rovo/sessions/<uuid>/metadata.json` (title and workspace) and `session_context.json` (file size and modification time only) |
 
 </details>
 
@@ -432,7 +434,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 ## Requirements
 
 - macOS, Linux, or Windows (PowerShell 5.1+ / PowerShell 7+)
-- One or more of: `claude`, `codex`, `agy`, `grok`, `kimi`, `qwen`, `prime-agent`, `opencode`, `pi`, `kiro-cli`, `cursor-agent`, `gemini`, `hermes`, `omp`, `yolop`, `muse`, `goose`, `copilot`, `auggie`, `kilo`, `cline`, `crush`, `vibe`, `droid`
+- One or more of: `claude`, `codex`, `agy`, `grok`, `kimi`, `qwen`, `prime-agent`, `opencode`, `pi`, `kiro-cli`, `cursor-agent`, `gemini`, `hermes`, `omp`, `yolop`, `muse`, `goose`, `copilot`, `auggie`, `kilo`, `cline`, `crush`, `vibe`, `droid`, `rovo`
 
 ## Install from source
 
@@ -459,6 +461,12 @@ including sessions created by `exec` and `serve`. Nested subagent/observer logs
 are excluded because they are not standalone resume targets. Its session index,
 writer leases and subagent artifacts are never modified. See
 [Muse compatibility notes](docs/muse-code.md) for the verified format and limits.
+
+For standalone Rovo CLI, AGF uses the session folder's UUID to resume in
+the recorded workspace. It reads the title and workspace from metadata and
+uses the nonempty context file's modification time for last activity. It
+never opens the transcript. Manage deletion in Rovo CLI. Legacy
+`~/.rovodev` stores and custom persistence directories are outside this scan.
 
 Sessions that Kilo Code, Cline or Mistral Vibe imported from another agent
 (Claude Code, Codex, OpenCode) are not listed again; AGF shows the original.

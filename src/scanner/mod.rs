@@ -26,9 +26,21 @@ pub mod pi;
 pub mod prime_agent;
 pub(crate) mod prompt;
 pub mod qwen;
+pub mod rovo;
 pub(crate) mod store_util;
 pub mod vibe;
 pub mod yolop;
+
+fn is_valid_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
 
 /// Truncate a string to `max` chars, appending "..." if truncated.
 pub(crate) fn truncate(s: &str, max: usize) -> String {
@@ -369,6 +381,7 @@ pub fn scan_agent(agent: Agent) -> Result<ScanOutcome, AgfError> {
         Agent::Cline => cline::scan(),
         Agent::Vibe => vibe::scan(),
         Agent::Droid => droid::scan(),
+        Agent::Rovo => rovo::scan(),
     }?;
     Ok(ScanOutcome::complete(sessions))
 }

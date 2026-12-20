@@ -150,6 +150,10 @@ fn delete_agent_sessions(agent: Agent, ids: &HashSet<&str>) -> Result<HashSet<St
             io::ErrorKind::Unsupported,
             "Factory Droid deletion is disabled: sessions are synced and carry settings sidecars Droid manages",
         )),
+        Agent::Rovo => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Use Rovo CLI to delete a session and its associated files",
+        )),
         Agent::Goose => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Goose deletion is disabled: use `goose session remove` so messages, usage, tags and child sessions stay consistent",
@@ -684,6 +688,7 @@ mod tests {
             Agent::Crush,
             Agent::Vibe,
             Agent::Droid,
+            Agent::Rovo,
         ] {
             assert!(!agent.supports_delete());
             let error = delete_agent_sessions(agent, &ids(&["session-1"])).unwrap_err();
