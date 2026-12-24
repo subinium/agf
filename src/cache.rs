@@ -90,7 +90,7 @@ pub(crate) struct SourceFingerprint {
     newest_mtime_ns: u64,
     total_size: u64,
     entries: u64,
-    /// Stable digest of every entry's path, type, mtime, and size. Aggregate
+    /// Stable digest of entry paths and metadata, including Unix file ctime. Aggregate
     /// maxima/totals alone miss a same-size edit to an older file whenever a
     /// different file still owns the newest mtime.
     digest: String,
@@ -451,6 +451,15 @@ fn record_entry(
         device,
         inode,
     );
+    // An in-place edit can keep the inode and size and restore the old mtime.
+    // Use the change time from the same stat, without reading file contents.
+    #[cfg(unix)]
+    if metadata.is_file() {
+        use sha2::Digest;
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(metadata.ctime().to_le_bytes());
+        hasher.update(metadata.ctime_nsec().to_le_bytes());
+    }
 }
 
 pub(crate) fn agent_fingerprint(agent: Agent) -> SourceFingerprint {
@@ -1118,6 +1127,36 @@ mod tests {
         assert_eq!(first.entries, second.entries);
         assert_ne!(first.digest, second.digest);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_detects_in_place_edit_with_restored_mtime() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_source("restored-mtime");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metadata.json");
+        fs::write(&path, b"old").unwrap();
+        let original = fs::metadata(&path).unwrap();
+        let first = source_fingerprint(std::slice::from_ref(&path));
+
+        // Even a filesystem with whole-second timestamps must see a new ctime.
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(&path, b"new").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        let second = source_fingerprint(std::slice::from_ref(&path));
+        assert_eq!(original.ino(), fs::metadata(&path).unwrap().ino());
+        assert_eq!(first.newest_mtime_ns, second.newest_mtime_ns);
+        assert_eq!(first.total_size, second.total_size);
+        assert_ne!(first.digest, second.digest);
+        assert_eq!(second, source_fingerprint(std::slice::from_ref(&path)));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
