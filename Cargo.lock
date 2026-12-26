@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agf"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -24,6 +24,7 @@ dependencies = [
  "unicode-width",
  "url",
  "walkdir",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

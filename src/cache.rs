@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::change_time::{change_time, listed};
 use crate::config;
 use crate::model::{Agent, Session};
 
@@ -90,7 +91,7 @@ pub(crate) struct SourceFingerprint {
     newest_mtime_ns: u64,
     total_size: u64,
     entries: u64,
-    /// Stable digest of entry paths and metadata, including Unix file ctime. Aggregate
+    /// Stable digest of entry paths and metadata, including file change times. Aggregate
     /// maxima/totals alone miss a same-size edit to an older file whenever a
     /// different file still owns the newest mtime.
     digest: String,
@@ -280,7 +281,7 @@ fn source_fingerprint(paths: &[PathBuf]) -> SourceFingerprint {
             record_dir(root, &mut fingerprint, &mut hasher);
             walk_fingerprint_dir(root, 1, &mut fingerprint, &mut hasher);
         } else {
-            record_file_or_link(root, &link, &mut fingerprint, &mut hasher);
+            record_file_or_link(root, &link, None, &mut fingerprint, &mut hasher);
         }
     }
     fingerprint.digest = crate::text::hex_lower(&hasher.finalize());
@@ -316,6 +317,7 @@ fn walk_fingerprint_dir(
         }
     }
     entries.sort_by_cached_key(fs::DirEntry::file_name);
+    let change_times = listed(dir);
     for entry in entries {
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
@@ -333,7 +335,8 @@ fn walk_fingerprint_dir(
             fingerprint.complete = false;
             continue;
         };
-        record_file_or_link(&path, &metadata, fingerprint, hasher);
+        let changed = change_times.get(&entry.file_name()).copied();
+        record_file_or_link(&path, &metadata, changed, fingerprint, hasher);
     }
 }
 
@@ -356,13 +359,14 @@ fn is_inert_sqlite_sidecar(path: &std::path::Path, metadata: &fs::Metadata) -> b
 fn record_file_or_link(
     path: &std::path::Path,
     metadata: &fs::Metadata,
+    changed: Option<i64>,
     fingerprint: &mut SourceFingerprint,
     hasher: &mut sha2::Sha256,
 ) {
     if is_inert_sqlite_sidecar(path, metadata) {
         return;
     }
-    record_entry(path, metadata, fingerprint, hasher);
+    record_entry(path, metadata, changed, fingerprint, hasher);
     if !metadata.file_type().is_symlink() {
         return;
     }
@@ -371,7 +375,7 @@ fn record_file_or_link(
             // Pi/Oh My Pi read file symlinks without walking linked
             // directories. Hash both the link and its actual target.
             match fs::canonicalize(path) {
-                Ok(target_path) => record_entry(&target_path, &target, fingerprint, hasher),
+                Ok(target_path) => record_entry(&target_path, &target, None, fingerprint, hasher),
                 Err(_) => fingerprint.complete = false,
             }
         }
@@ -414,6 +418,7 @@ fn record_dir(
 fn record_entry(
     path: &std::path::Path,
     metadata: &fs::Metadata,
+    changed: Option<i64>,
     fingerprint: &mut SourceFingerprint,
     hasher: &mut sha2::Sha256,
 ) {
@@ -455,19 +460,30 @@ fn record_entry(
         device,
         inode,
     );
-    // An in-place edit can keep the inode and size and restore the old mtime.
-    // Use the change time from the same stat, without reading file contents.
-    #[cfg(unix)]
-    if metadata.is_file() {
+    // An edit can keep the size and restore the old mtime, but not the change
+    // time the filesystem maintains.
+    if metadata.is_file()
+        && let Some((time, nanos)) = change_time(path, metadata, changed)
+    {
         use sha2::Digest;
-        use std::os::unix::fs::MetadataExt;
-        hasher.update(metadata.ctime().to_le_bytes());
-        hasher.update(metadata.ctime_nsec().to_le_bytes());
+        hasher.update(time.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
     }
 }
 
 pub(crate) fn agent_fingerprint(agent: Agent) -> SourceFingerprint {
-    source_fingerprint(&config::data_sources(agent))
+    let mut fingerprint = source_fingerprint(&config::data_sources(agent));
+    // Cursor names a project only by a lossy slug, and its scanner drops the
+    // sessions of a slug that matches no folder. Which folders exist is
+    // therefore an input like any file: without it, a project that was
+    // unmounted or moved during one scan stayed hidden after it came back.
+    if agent == Agent::CursorAgent {
+        match crate::scanner::cursor_agent::resolved_projects(OUTSIDE_PROBE_LIMIT) {
+            Some(projects) => fingerprint.sources.extend(projects),
+            None => fingerprint.complete = false,
+        }
+    }
+    fingerprint
 }
 
 /// Fingerprint several agents at once. Each walk is dominated by `lstat`
@@ -523,9 +539,10 @@ pub fn load_cache() -> (Vec<Session>, Vec<Agent>) {
     (loaded.sessions, loaded.stale)
 }
 
-/// Longest a launch waits for projects' `.git/HEAD` files. Reading them takes
-/// microseconds each; the limit is for a project on an unresponsive mount.
-const BRANCH_REFRESH_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Longest a launch waits for answers from project folders, which live outside
+/// the agents' stores. Each takes microseconds; the limit is for a project on
+/// an unresponsive mount.
+const OUTSIDE_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Result of [`load_cache_detailed`].
 pub struct LoadedCache {
@@ -604,7 +621,7 @@ pub fn load_cache_detailed() -> LoadedCache {
 
     // Claude rows show each project's live branch, which lives outside every
     // fingerprinted source, so a checkout never makes the entry stale.
-    crate::scanner::claude::refresh_branches(&mut sessions, BRANCH_REFRESH_LIMIT);
+    crate::scanner::claude::refresh_branches(&mut sessions, OUTSIDE_PROBE_LIMIT);
     sessions.sort_by(|a, b| crate::model::compare_sessions(a, b, crate::model::SortMode::Time));
     LoadedCache {
         sessions,
@@ -1174,33 +1191,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn fingerprint_detects_in_place_edit_with_restored_mtime() {
-        use std::os::unix::fs::MetadataExt;
-
         let dir = temp_source("restored-mtime");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("metadata.json");
         fs::write(&path, b"old").unwrap();
         let original = fs::metadata(&path).unwrap();
-        let first = source_fingerprint(std::slice::from_ref(&path));
+        // As a source of its own and as an entry of a walked directory.
+        let sources = [path.clone(), dir.clone()];
+        let observe = || {
+            sources
+                .each_ref()
+                .map(|s| source_fingerprint(std::slice::from_ref(s)))
+        };
+        let restore_mtime = |path: &std::path::Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(original.modified().unwrap())
+                .unwrap();
+        };
+        let first = observe();
 
         // Even a filesystem with whole-second timestamps must see a new ctime.
         std::thread::sleep(Duration::from_millis(1100));
         fs::write(&path, b"new").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(original.modified().unwrap())
-            .unwrap();
-        let second = source_fingerprint(std::slice::from_ref(&path));
-        assert_eq!(original.ino(), fs::metadata(&path).unwrap().ino());
-        assert_eq!(first.newest_mtime_ns, second.newest_mtime_ns);
-        assert_eq!(first.total_size, second.total_size);
-        assert_ne!(first.digest, second.digest);
-        assert_eq!(second, source_fingerprint(std::slice::from_ref(&path)));
+        restore_mtime(&path);
+        let second = observe();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(original.ino(), fs::metadata(&path).unwrap().ino());
+        }
+        // Reading the file, as every scan does, is not a change.
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(second, observe());
+
+        // Another file with the same size and mtime takes its place.
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, b"two").unwrap();
+        restore_mtime(&replacement);
+        fs::rename(&replacement, &path).unwrap();
+        let third = observe();
+
+        for (before, after) in first.iter().zip(&second).chain(second.iter().zip(&third)) {
+            assert_eq!(before.newest_mtime_ns, after.newest_mtime_ns);
+            assert_eq!(before.total_size, after.total_size);
+            assert_eq!(before.entries, after.entries);
+            assert_ne!(before.digest, after.digest);
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -327,6 +327,37 @@ fn trim_partial_first_line(bytes: &[u8]) -> String {
     }
 }
 
+/// Ask `probe` about each key, waiting at most `limit` in total, and return
+/// the answers that arrived. For questions about project folders, which can be
+/// on an unresponsive mount that must not hold up a launch: the detached thread
+/// is left behind with the call that hangs.
+pub(crate) fn probe_within<T: Send + 'static>(
+    keys: std::collections::HashSet<String>,
+    limit: std::time::Duration,
+    probe: fn(&str) -> T,
+) -> std::collections::HashMap<String, T> {
+    let mut answers = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return answers;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for key in keys {
+            let answer = probe(&key);
+            if sender.send((key, answer)).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + limit;
+    while let Ok((key, answer)) =
+        receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    {
+        answers.insert(key, answer);
+    }
+    answers
+}
+
 /// What one scanner read.
 pub struct ScanOutcome {
     pub sessions: Vec<Session>,
@@ -469,6 +500,26 @@ pub fn scan_agents_detailed_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_within_gives_up_on_a_probe_that_hangs() {
+        let start = std::time::Instant::now();
+        let keys = ["quick".to_string(), "hangs".to_string()].into();
+        let answers = probe_within(keys, std::time::Duration::from_millis(200), |key| {
+            if key == "hangs" {
+                thread::sleep(std::time::Duration::from_secs(60));
+            }
+            key.len()
+        });
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        // `quick` may be queued behind the hung probe; it is never wrong.
+        assert!(!answers.contains_key("hangs"));
+        assert!(answers.get("quick").is_none_or(|&len| len == 5));
+
+        let keys = ["a".to_string(), "bc".to_string()].into();
+        let answers = probe_within(keys, std::time::Duration::from_secs(30), str::len);
+        assert_eq!((answers["a"], answers["bc"]), (1, 2));
+    }
     use std::io::Write;
 
     fn write_tmp(name: &str, content: &[u8]) -> std::path::PathBuf {

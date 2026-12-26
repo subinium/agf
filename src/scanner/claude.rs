@@ -7,7 +7,9 @@ use serde_json::Value;
 use crate::error::AgfError;
 use crate::model::{Agent, Session};
 use crate::scanner::prompt::{self, Prompt};
-use crate::scanner::{collapse_whitespace, for_each_bounded_line_with_overflow, read_head_tail};
+use crate::scanner::{
+    collapse_whitespace, for_each_bounded_line_with_overflow, probe_within, read_head_tail,
+};
 
 /// Per-file I/O cap for `scan_session_metadata`. Files larger than the sum
 /// fall back to head + tail reads; smaller files are read in full. Sized so
@@ -288,35 +290,15 @@ fn read_git_branch(project_path: &str) -> Option<String> {
 }
 
 /// Replace the cached branch of every Claude row with the branch its project
-/// is on now, reading each project's `.git/HEAD` once.
-///
-/// Waits at most `limit` in total: a project on an unresponsive mount must
-/// not hold up a launch, and rows not reached in time keep the cached branch.
+/// is on now, reading each project's `.git/HEAD` once. Rows whose project does
+/// not answer within `limit` keep the cached branch.
 pub(crate) fn refresh_branches(sessions: &mut [Session], limit: std::time::Duration) {
     let projects: HashSet<String> = sessions
         .iter()
         .filter(|session| session.agent == Agent::ClaudeCode)
         .map(|session| session.project_path.clone())
         .collect();
-    if projects.is_empty() {
-        return;
-    }
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for project in projects {
-            let branch = read_git_branch(&project);
-            if sender.send((project, branch)).is_err() {
-                return;
-            }
-        }
-    });
-    let deadline = std::time::Instant::now() + limit;
-    let mut branches = HashMap::new();
-    while let Ok((project, branch)) =
-        receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-    {
-        branches.insert(project, branch);
-    }
+    let branches = probe_within(projects, limit, read_git_branch);
     for session in sessions {
         if session.agent == Agent::ClaudeCode
             && let Some(branch) = branches.get(&session.project_path)
