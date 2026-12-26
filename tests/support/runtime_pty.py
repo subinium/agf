@@ -971,6 +971,9 @@ def verify_theme_case(case, run, fixture):
         run.setting_input(DOWN, "Show recap", "Off", "select Show recap")
         run.setting_input(DOWN, "Appearance", "Auto", "fourth setting is reachable")
         run.theme_selection("dark", "Appearance")
+        # Another window pins a session after this one loaded the settings.
+        fixture.config.parent.mkdir(parents=True, exist_ok=True)
+        fixture.config.write_text('pinned_sessions = ["claude:other-window"]\n', encoding="utf-8")
         run.setting_input(b"\r", "Appearance", "Dark", "Enter cycles Auto to Dark")
         run.theme_selection("dark", "Appearance")
         assert 'appearance = "dark"' in fixture.config.read_text(encoding="utf-8")
@@ -988,10 +991,13 @@ def verify_theme_case(case, run, fixture):
         run.theme_selection("light", "Appearance")
         run.input_frame(b"\x1b", [BROWSE_COUNT], "appearance changes return to the same Browse")
         run.theme_selection("light")
-        assert 'appearance = "light"' in fixture.config.read_text(encoding="utf-8")
+        saved = fixture.config.read_text(encoding="utf-8")
+        assert 'appearance = "light"' in saved
+        assert "claude:other-window" in saved, "a save dropped another window's pin"
         assert run.background_replies == 0, "appearance must not add terminal background queries"
         return {"appearance_live_cycle": True, "appearance_20x8": True,
-                "appearance_config_saved": "light", "no_osc_background_probe": True}
+                "appearance_config_saved": "light", "other_window_pin_kept": True,
+                "no_osc_background_probe": True}
 
     appearance = "light" if fixture.appearance == "auto_light" else fixture.appearance
     run.theme_selection(appearance, "PTY_FIXTURE_ONLY")

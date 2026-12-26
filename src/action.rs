@@ -117,7 +117,7 @@ pub fn preview_cd_and(shell: &CommandShell, session: &Session, cmd: &str) -> Str
 
 /// Detect editor from config, then $EDITOR, then $VISUAL, fallback to "vim".
 ///
-/// Resolved once per process and cached: `save_editable()` never writes the
+/// Resolved once per process and cached: `save_changes()` never writes the
 /// `editor` key, so the value cannot change observably mid-run, and this is
 /// called from the action-menu render path every frame (same rationale as
 /// `CommandShell::from_env` in shell.rs).

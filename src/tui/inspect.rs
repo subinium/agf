@@ -715,6 +715,7 @@ mod tests {
             agent_counts: HashMap::from([(Agent::ClaudeCode, 3)]),
             pinned_sessions: Vec::new(),
             settings: crate::settings::Settings::default(),
+            saved_settings: crate::settings::Settings::default(),
             groups: Vec::new(),
             group_expanded: HashSet::new(),
             grouped_selected: 0,

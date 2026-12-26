@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-26
+
+### Fixed
+
+- Two agf windows no longer undo each other's settings. Saving wrote every
+  setting the window had loaded, so changing the theme in one window dropped a
+  session pinned in another. A save now writes only what that window changed.
+- `agf setup` appends its line instead of rewriting the shell startup file, so a
+  line another program adds at the same moment is kept, and running it several
+  times at once adds the line only once (#79).
+- Session listings are scanned again at least once a day even when no change is
+  visible, so an edit the file system hides, for example on a FAT drive, no
+  longer stays hidden indefinitely. The TUI keeps showing the cached rows
+  meanwhile.
+- A window left open no longer replaces newer cached sessions with its own older
+  ones when it closes.
+- A crash while agf was writing its cache no longer blocks cache updates for the
+  next five minutes. The lock is now one the operating system releases.
+
 ### Changed
 
 - SuperLightTUI 0.27.2.

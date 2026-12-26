@@ -1,36 +1,176 @@
-//! Atomic file replacement with explicit durability error reporting.
+//! Atomic file replacement with explicit durability error reporting, and the
+//! ways agf edits a file that other processes edit too ([`update`], [`append`]).
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-/// Write `contents` to `path` atomically: a sibling temp file is written and
-/// synced to disk, then renamed over the destination. On Unix, the containing
-/// directory is synced after rename to persist the replacement directory entry.
-/// A directory-sync error is reported even though replacement already happened.
+/// Longest an agf process waits for another one's edit, which takes
+/// milliseconds.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Held while editing a file agf processes share. The operating system
+/// releases it when the process ends, however it ends. (On Unix a child being
+/// spawned at that moment can hold it a little longer, until it execs.)
+pub struct Lock {
+    _file: Option<fs::File>,
+}
+
+/// Take the lock file at `path`, creating it if needed. It is never removed:
+/// deleting a lock file lets two processes lock different files of one name.
+///
+/// Fails only when another process keeps the lock for [`LOCK_WAIT`]. Where the
+/// filesystem has no locks (some network mounts) or the lock file cannot be
+/// created, this returns without one instead of making agf unable to save.
+pub fn lock(path: &Path) -> io::Result<Lock> {
+    lock_within(path, LOCK_WAIT)
+}
+
+fn lock_within(path: &Path, wait: Duration) -> io::Result<Lock> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut options = fs::OpenOptions::new();
+    let Ok(file) = options.create(true).truncate(false).write(true).open(path) else {
+        return Ok(Lock { _file: None });
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Lock { _file: Some(file) }),
+            Err(fs::TryLockError::Error(_)) => return Ok(Lock { _file: None }),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "another agf process is still writing",
+                ));
+            }
+        }
+    }
+}
+
+/// Edit the text file at `path` without losing anyone else's change.
+///
+/// `edit` gets the current text (`None` when the file does not exist) and
+/// returns the new text, or `None` to leave the file alone. Returns whether
+/// the file was written.
+///
+/// agf processes take turns through the lock at `lock_path`. Other programs,
+/// such as an editor, know nothing about that lock, so the file is read again
+/// right before it is replaced, and if it changed `edit` runs again on the new
+/// text. Only a write that lands between that read and the rename can still be
+/// lost; to add to a file without even that gap, use [`append`]. Always derive
+/// the result from the text passed in, not from an earlier read.
+pub fn update(
+    path: &Path,
+    lock_path: &Path,
+    mut edit: impl FnMut(Option<&str>) -> io::Result<Option<String>>,
+) -> io::Result<bool> {
+    const ATTEMPTS: usize = 5;
+    let _lock = lock(lock_path)?;
+    for _ in 0..ATTEMPTS {
+        let before = read_optional(path)?;
+        let Some(after) = edit(before.as_deref())? else {
+            return Ok(false);
+        };
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let unchanged = || Ok(read_optional(path)? == before);
+        if replace_if(path, |out| out.write_all(after.as_bytes()), unchanged)? {
+            return Ok(true);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "another program keeps changing the file",
+    ))
+}
+
+/// Append text to the text file at `path`, creating it if needed.
+///
+/// `text` gets the current content and returns what to append, or `None` to
+/// leave the file alone. Returns whether anything was appended.
+///
+/// Nothing is replaced, so a line another program appends at the same moment
+/// survives, and so do the file's permissions, links and attributes. agf
+/// processes take turns through the lock at `lock_path`.
+pub fn append(
+    path: &Path,
+    lock_path: &Path,
+    text: impl FnOnce(&str) -> Option<String>,
+) -> io::Result<bool> {
+    let _lock = lock(lock_path)?;
+    // Refuses a file that is not UTF-8, such as a UTF-16 PowerShell profile,
+    // which UTF-8 text at its end would corrupt.
+    let Some(text) = text(&read_optional(path)?.unwrap_or_default()) else {
+        return Ok(false);
+    };
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    let length = file.metadata()?.len();
+    let written = file.write_all(text.as_bytes());
+    if let Err(error) = written.and_then(|()| file.sync_all()) {
+        // A full disk must not leave half a line in a shell startup file.
+        // (Windows cannot truncate through an append handle.)
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_len(length));
+        return Err(error);
+    }
+    Ok(true)
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Replace `path` atomically: a sibling temp file is written and synced to
+/// disk, then renamed over the destination. On Unix, the containing directory
+/// is synced after the rename; an error there is reported even though the new
+/// contents may already be visible at the destination.
 /// Other platforms use their native rename semantics; this does not promise
 /// Windows crash durability or atomic replacement in every sharing mode.
 ///
-/// Every caller rewrites a file it does not own the only copy of —
-/// `~/.claude/history.jsonl`, `~/.codex/history.jsonl`, the user's shell rc,
-/// the session cache — by reading it, transforming it in memory and writing
-/// the result back. A plain `fs::write` truncates the destination first, so an
-/// interruption (crash, power loss, ENOSPC) between the truncate and the last
-/// byte leaves a half-written file and no original to fall back on.
-/// `rename(2)` is atomic within a filesystem, so a concurrent reader sees
-/// either the old file or the complete new one, never a torn prefix.
-pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    write_atomic_with(path, |out| out.write_all(contents))
-}
-
-/// [`write_atomic`] for content produced incrementally: `write` streams into
-/// a buffered writer on the temp file, so a large serialized value never has
-/// to exist in memory as one byte string.
+/// A plain `fs::write` truncates the destination first, so an interruption
+/// (crash, power loss, ENOSPC) between the truncate and the last byte leaves a
+/// half-written file and no original to fall back on. `rename(2)` is atomic
+/// within a filesystem, so a concurrent reader sees either the old file or the
+/// complete new one, never a torn prefix.
+///
+/// `write` streams into a buffered writer on the temp file, so a large
+/// serialized value never has to exist in memory as one byte string. To edit
+/// a file others also change, use [`update`].
 pub fn write_atomic_with(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
+    replace_if(path, write, || Ok(true)).map(|_| ())
+}
+
+/// Write the replacement, then put it in place only if `still_valid` agrees.
+/// Asking after the slow part (writing and syncing) leaves just the rename
+/// between the answer and the replacement.
+fn replace_if(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    still_valid: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
     let destination = resolve_symlink_target(path)?;
     let permissions = match fs::metadata(&destination) {
         Ok(metadata) => Some(metadata.permissions()),
@@ -56,10 +196,18 @@ pub fn write_atomic_with(
     }
     drop(file);
 
-    fs::rename(&tmp, &destination).inspect_err(|_| {
+    let replaced = still_valid().and_then(|valid| {
+        if valid {
+            fs::rename(&tmp, &destination)?;
+        }
+        Ok(valid)
+    });
+    if !matches!(replaced, Ok(true)) {
         let _ = fs::remove_file(&tmp);
-    })?;
-    sync_parent(&destination)
+        return replaced;
+    }
+    sync_parent(&destination)?;
+    Ok(true)
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
@@ -153,6 +301,10 @@ fn create_unique_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 mod tests {
     use super::*;
 
+    fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+        write_atomic_with(path, |out| out.write_all(contents))
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
@@ -166,6 +318,88 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_lock_excludes_others_until_it_is_dropped() {
+        let dir = temp_dir("lock");
+        let path = dir.join("made/on demand.lock");
+        let held = lock(&path).unwrap();
+        let error = lock_within(&path, Duration::from_millis(30)).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(held);
+        // Not `ZERO`: a child another test is spawning can still hold it.
+        assert!(lock(&path).unwrap()._file.is_some());
+        // Unable to lock is not unable to save.
+        assert!(lock(&dir).unwrap()._file.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_starts_over_when_another_program_edits_the_file() {
+        let dir = temp_dir("update-race");
+        let (path, lock) = (dir.join("rc"), dir.join("lock"));
+        fs::write(&path, "one\n").unwrap();
+        let mut calls = 0;
+        let written = update(&path, &lock, |current| {
+            calls += 1;
+            if calls == 1 {
+                // An editor saves while agf prepares its change.
+                fs::write(&path, "one\neditor\n")?;
+            }
+            Ok(Some(format!("{}agf\n", current.unwrap())))
+        });
+        assert!(written.unwrap());
+        assert_eq!(calls, 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\neditor\nagf\n");
+
+        // It gives up, leaving the other program's text, if that never stops.
+        let mut n = 0;
+        let error = update(&path, &lock, |_| {
+            n += 1;
+            fs::write(&path, format!("busy {n}"))?;
+            Ok(Some("agf".into()))
+        });
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("busy {n}"));
+
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(!update(&path, &lock, |_| Ok(None)).unwrap());
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["lock", "rc"], "temporary files left behind");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_keeps_lines_other_programs_append_meanwhile() {
+        let dir = temp_dir("append");
+        let (path, lock) = (dir.join("new/rc"), dir.join("lock"));
+        assert!(append(&path, &lock, |_| Some("one\n".into())).unwrap());
+        // A program that opened the file before agf wrote, and writes after.
+        let mut other = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let added = append(&path, &lock, |current| {
+            assert_eq!(current, "one\n");
+            other.write_all(b"two\n").unwrap();
+            Some("agf\n".into())
+        });
+        assert!(added.unwrap());
+        other.write_all(b"three\n").unwrap();
+        let expected = "one\ntwo\nagf\nthree\n";
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert!(!append(&path, &lock, |_| None).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+
+        let utf16 = b"\xff\xfea\0\n\0";
+        fs::write(&path, utf16).unwrap();
+        let error = append(&path, &lock, |_| Some("agf\n".into())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), utf16);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
