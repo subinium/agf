@@ -35,6 +35,10 @@ Say the new agent is `Foo`, CLI `foo`, sessions under `~/.foo/sessions/`.
    - The walk does not follow symlinked directories below a source. If your
      scanner does (`path.is_dir()` follows links, `entry.file_type()` does not),
      list the files behind them too, as `linked_dirs()` does for Claude Code.
+   - If the listing depends on something outside the store, such as whether a
+     project folder exists, no source covers it. See how `cache::agent_fingerprint`
+     handles Cursor, and ask through `probe_within()`: a project can be on an
+     unresponsive mount.
 
 3. **`src/scanner/foo.rs`** — implement `pub fn scan() -> Result<Vec<Session>, AgfError>`.
    - Return a `Session` per resumable session. Set `timestamp` (Unix **ms**) to the

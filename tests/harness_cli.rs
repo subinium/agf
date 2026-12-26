@@ -567,12 +567,12 @@ fn rovo_uses_metadata_and_restores_the_selected_workspace() {
 /// this puts stub executables on PATH. (`agf search` always rescans.)
 #[cfg(unix)]
 #[test]
-fn cached_listings_follow_checkouts_and_symlinked_stores() {
+fn cached_listings_follow_changes_outside_the_store() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let fixture = Fixture::new("cached");
     let bin = PathBuf::from(fixture.project("bin"));
-    for name in ["claude", "gemini"] {
+    for name in ["claude", "gemini", "cursor-agent"] {
         fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
         fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -635,6 +635,22 @@ fn cached_listings_follow_checkouts_and_symlinked_stores() {
         .unwrap();
         assert_eq!(list("gemini")["summaries"][0], json!(title));
     }
+
+    // Cursor hides sessions whose project folder does not exist.
+    let moved = fixture.root.join("moved");
+    let slug = moved.to_string_lossy()[1..].replace('/', "-");
+    let transcripts = fixture
+        .home
+        .join(".cursor/projects")
+        .join(slug)
+        .join("agent-transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(transcripts.join(format!("{id}.txt")), "user:\nhello\n").unwrap();
+    assert_eq!(list("cursor-agent"), Value::Null);
+    fs::create_dir(&moved).unwrap();
+    assert_eq!(list("cursor-agent")["project_path"], json!(moved));
+    fs::remove_dir(&moved).unwrap();
+    assert_eq!(list("cursor-agent"), Value::Null);
 }
 
 #[test]

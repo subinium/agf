@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-26
+
+### Fixed
+
+- Windows: session listings no longer miss an edit or a replaced file that
+  keeps the size and restores the modification time. The cache fingerprint now
+  includes the change time NTFS keeps for each file, as 0.19.0 did on Unix.
+- Cursor sessions whose project folder was missing during a scan (an unmounted
+  drive, a moved checkout) reappear once the folder is back, and sessions of a
+  folder that is gone are hidden, without waiting for a Cursor file to change.
+
 ## [0.19.0] - 2026-12-26
 
 ### Fixed

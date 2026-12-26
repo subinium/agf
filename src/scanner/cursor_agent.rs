@@ -31,6 +31,39 @@ pub fn scan() -> Result<Vec<Session>, AgfError> {
     scan_from(&crate::config::cursor_dir()?)
 }
 
+/// The folder each project slug with transcripts stands for right now, as
+/// sorted `slug -> path` lines; slugs that match no folder are left out.
+/// `None` when they could not all be resolved within `limit`.
+pub(crate) fn resolved_projects(limit: std::time::Duration) -> Option<Vec<String>> {
+    let Ok(cursor_dir) = crate::config::cursor_dir() else {
+        return Some(Vec::new());
+    };
+    resolved_projects_from(&cursor_dir.join("projects"), limit)
+}
+
+fn resolved_projects_from(projects: &Path, limit: std::time::Duration) -> Option<Vec<String>> {
+    let Ok(entries) = std::fs::read_dir(projects) else {
+        return Some(Vec::new());
+    };
+    let slugs: std::collections::HashSet<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.path().join("agent-transcripts").is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    let expected = slugs.len();
+    let resolved = crate::scanner::probe_within(slugs, limit, decode_dash_path);
+    if resolved.len() < expected {
+        return None;
+    }
+    let mut lines: Vec<String> = resolved
+        .into_iter()
+        .filter_map(|(slug, path)| Some(format!("{slug} -> {}", path?.display())))
+        .collect();
+    lines.sort();
+    Some(lines)
+}
+
 fn scan_from(cursor_dir: &Path) -> Result<Vec<Session>, AgfError> {
     let projects_dir = cursor_dir.join("projects");
 
@@ -460,6 +493,27 @@ fn solve(parts: &[&str], idx: usize, current: &Path, budget: &mut usize) -> Opti
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_projects_follow_folders_that_come_and_go() {
+        let (cursor_dir, real_proj, encoded) = make_fixture("resolved");
+        place_session(&cursor_dir, &encoded, "some-session");
+        let projects = cursor_dir.join("projects");
+        // Without transcripts the scanner never asks about a slug.
+        fs::create_dir_all(projects.join("tmp")).unwrap();
+        let limit = std::time::Duration::from_secs(30);
+
+        let present = vec![format!("{encoded} -> {}", real_proj.display())];
+        assert_eq!(resolved_projects_from(&projects, limit), Some(present));
+        fs::remove_dir_all(&real_proj).unwrap();
+        assert_eq!(resolved_projects_from(&projects, limit), Some(vec![]));
+        assert_eq!(
+            resolved_projects_from(&cursor_dir.join("absent"), limit),
+            Some(vec![])
+        );
+        fs::remove_dir_all(cursor_dir).unwrap();
+    }
 
     #[test]
     fn decode_dash_path_rejects_raw_paths_and_traversal() {
