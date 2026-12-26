@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-26
+
+### Fixed
+
+- Session listings no longer miss an in-place edit that keeps the file's size
+  and restores its modification time: on Unix the cache fingerprint now
+  includes each file's change time, taken from the same `stat`. A metadata-only
+  change such as `chmod` can cost one extra rescan. Contributed by @sraizada42
+  (#103).
+- Claude Code rows show the branch each project is on now. The branch comes
+  from the project's `.git/HEAD`, which the cache does not track, so a checkout
+  kept showing the old branch until some Claude session changed.
+- Claude Code, Gemini and Yolop sessions behind a symlinked directory refresh
+  when they change. The scanners followed those links but the cache fingerprint
+  did not.
+- Cursor sessions are cached again when a chat's `store.db` uses a write-ahead
+  log. Opening one, even read-only, touches its `-shm` file; the fingerprint
+  counted that as a change, so Cursor was rescanned on every launch.
+
 ## [0.18.1] - 2026-12-20
 
 ### Added

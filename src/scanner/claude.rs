@@ -287,6 +287,45 @@ fn read_git_branch(project_path: &str) -> Option<String> {
     }
 }
 
+/// Replace the cached branch of every Claude row with the branch its project
+/// is on now, reading each project's `.git/HEAD` once.
+///
+/// Waits at most `limit` in total: a project on an unresponsive mount must
+/// not hold up a launch, and rows not reached in time keep the cached branch.
+pub(crate) fn refresh_branches(sessions: &mut [Session], limit: std::time::Duration) {
+    let projects: HashSet<String> = sessions
+        .iter()
+        .filter(|session| session.agent == Agent::ClaudeCode)
+        .map(|session| session.project_path.clone())
+        .collect();
+    if projects.is_empty() {
+        return;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for project in projects {
+            let branch = read_git_branch(&project);
+            if sender.send((project, branch)).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let mut branches = HashMap::new();
+    while let Ok((project, branch)) =
+        receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    {
+        branches.insert(project, branch);
+    }
+    for session in sessions {
+        if session.agent == Agent::ClaudeCode
+            && let Some(branch) = branches.get(&session.project_path)
+        {
+            session.git_branch.clone_from(branch);
+        }
+    }
+}
+
 pub fn scan() -> Result<Vec<Session>, AgfError> {
     scan_from(&crate::config::claude_dir()?)
 }
@@ -523,6 +562,36 @@ mod tests {
         let path = proj.join(format!("{session_id}.jsonl"));
         let mut f = fs::File::create(&path).unwrap();
         f.write_all(b"{}\n").unwrap();
+    }
+
+    #[test]
+    fn refresh_branches_follows_checkouts_of_claude_projects_only() {
+        let root = make_claude_dir("branches");
+        let project = root.join("repo");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        let row = |agent, path: &std::path::Path| Session {
+            agent,
+            session_id: "s".into(),
+            project_name: "repo".into(),
+            project_path: path.to_string_lossy().into_owned(),
+            summaries: Vec::new(),
+            timestamp: 1,
+            git_branch: Some("main".into()),
+            worktree: None,
+            recap: None,
+            interactive: true,
+        };
+        let mut sessions = vec![
+            row(Agent::ClaudeCode, &project),
+            row(Agent::ClaudeCode, &root.join("deleted")),
+            // Codex records the branch of the session itself.
+            row(Agent::Codex, &project),
+        ];
+        refresh_branches(&mut sessions, std::time::Duration::from_secs(30));
+        let branches: Vec<_> = sessions.iter().map(|s| s.git_branch.as_deref()).collect();
+        assert_eq!(branches, [Some("feature/x"), None, Some("main")]);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

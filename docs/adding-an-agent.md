@@ -26,12 +26,15 @@ Say the new agent is `Foo`, CLI `foo`, sessions under `~/.foo/sessions/`.
 2. **`src/config.rs`** — add a `foo_sessions_dir()` (or `_dir()`) helper returning
    the on-disk location. Use `dirs::` for platform-correct paths, and
    `AgfError::NoDataDir` (not `NoHomeDir`) when a `dirs::data_dir()` lookup fails.
-   Then add the `data_sources()` arm: the paths whose mtime decides cache
-   freshness.
+   Then add the `data_sources()` arm: the paths whose metadata decides
+   cache freshness.
    - It must cover **every** file your scanner reads, not just its primary index —
      a source you omit can change without invalidating the cache, so `agf` keeps
      serving a stale payload. Within that constraint keep it narrow: each path is
      stat-walked on every launch.
+   - The walk does not follow symlinked directories below a source. If your
+     scanner does (`path.is_dir()` follows links, `entry.file_type()` does not),
+     list the files behind them too, as `linked_dirs()` does for Claude Code.
 
 3. **`src/scanner/foo.rs`** — implement `pub fn scan() -> Result<Vec<Session>, AgfError>`.
    - Return a `Session` per resumable session. Set `timestamp` (Unix **ms**) to the

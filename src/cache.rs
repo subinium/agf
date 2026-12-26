@@ -337,16 +337,20 @@ fn walk_fingerprint_dir(
     }
 }
 
-/// True for an empty SQLite write-ahead log. It holds no frames, so the
-/// database reads exactly as if it were absent; SQLite creates one on any
-/// open (agf's read-only opens leave one behind) and deletes it on a
-/// writer's clean close, so its presence alone must not read as a change.
-fn is_empty_wal(path: &std::path::Path, metadata: &fs::Metadata) -> bool {
+/// True for SQLite sidecars whose state says nothing about the data.
+///
+/// - `-shm` is the WAL's shared-memory index. Any open rebuilds or relocks
+///   it, agf's own read-only opens included, so counting it made every scan
+///   of a WAL store in a walked tree invalidate itself and never be cached.
+/// - An empty `-wal` holds no frames, so the database reads exactly as if it
+///   were absent; SQLite creates one on any open (agf's read-only opens
+///   leave one behind) and deletes it on a writer's clean close.
+fn is_inert_sqlite_sidecar(path: &std::path::Path, metadata: &fs::Metadata) -> bool {
     metadata.is_file()
-        && metadata.len() == 0
-        && path
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().ends_with(b"-wal"))
+        && path.file_name().is_some_and(|name| {
+            let name = name.as_encoded_bytes();
+            name.ends_with(b"-shm") || (metadata.len() == 0 && name.ends_with(b"-wal"))
+        })
 }
 
 fn record_file_or_link(
@@ -355,7 +359,7 @@ fn record_file_or_link(
     fingerprint: &mut SourceFingerprint,
     hasher: &mut sha2::Sha256,
 ) {
-    if is_empty_wal(path, metadata) {
+    if is_inert_sqlite_sidecar(path, metadata) {
         return;
     }
     record_entry(path, metadata, fingerprint, hasher);
@@ -519,6 +523,10 @@ pub fn load_cache() -> (Vec<Session>, Vec<Agent>) {
     (loaded.sessions, loaded.stale)
 }
 
+/// Longest a launch waits for projects' `.git/HEAD` files. Reading them takes
+/// microseconds each; the limit is for a project on an unresponsive mount.
+const BRANCH_REFRESH_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Result of [`load_cache_detailed`].
 pub struct LoadedCache {
     pub sessions: Vec<Session>,
@@ -594,6 +602,9 @@ pub fn load_cache_detailed() -> LoadedCache {
         }
     }
 
+    // Claude rows show each project's live branch, which lives outside every
+    // fingerprinted source, so a checkout never makes the entry stale.
+    crate::scanner::claude::refresh_branches(&mut sessions, BRANCH_REFRESH_LIMIT);
     sessions.sort_by(|a, b| crate::model::compare_sessions(a, b, crate::model::SortMode::Time));
     LoadedCache {
         sessions,
@@ -1085,6 +1096,40 @@ mod tests {
         let without = source_fingerprint(std::slice::from_ref(&index));
         fs::write(&index, b"").unwrap();
         assert_ne!(source_fingerprint(std::slice::from_ref(&index)), without);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fingerprint_ignores_the_shm_file_a_read_only_open_touches() {
+        let dir = temp_source("shm");
+        fs::create_dir(&dir).unwrap();
+        let db = dir.join("store.db");
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let read = || {
+            let reader = crate::scanner::store_util::open_read_only(&db).unwrap();
+            let _: i64 = reader
+                .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap();
+        };
+        let walk = || source_fingerprint(std::slice::from_ref(&dir));
+
+        // With a live writer: reading changes nothing, a commit does.
+        let live = walk();
+        read();
+        assert_eq!(walk(), live);
+        writer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        assert_ne!(walk(), live);
+
+        // After a clean close each open recreates the sidecars.
+        drop(writer);
+        let closed = walk();
+        for _ in 0..2 {
+            read();
+            assert_eq!(walk(), closed);
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
