@@ -30,8 +30,8 @@ Say the new agent is `Foo`, CLI `foo`, sessions under `~/.foo/sessions/`.
    cache freshness.
    - It must cover **every** file your scanner reads, not just its primary index —
      a source you omit can change without invalidating the cache, so `agf` keeps
-     serving a stale payload. Within that constraint keep it narrow: each path is
-     stat-walked on every launch.
+     serving a stale payload, for up to a day (`MAX_ENTRY_AGE_MS`). Within that
+     constraint keep it narrow: each path is stat-walked on every launch.
    - The walk does not follow symlinked directories below a source. If your
      scanner does (`path.is_dir()` follows links, `entry.file_type()` does not),
      list the files behind them too, as `linked_dirs()` does for Claude Code.

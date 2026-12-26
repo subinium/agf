@@ -60,7 +60,15 @@ use crate::model::{Agent, Session};
 // Bumped to 10 in v0.15.0: fingerprints include followed file-symlink targets
 // and explicitly reject incomplete filesystem observations as fresh state.
 // Bumped to 11: Antigravity agent registered.
-const CACHE_VERSION: u32 = 11;
+// Bumped to 12: entries record when they were scanned.
+const CACHE_VERSION: u32 = 12;
+
+/// Age at which an entry is scanned again even though its fingerprint still
+/// matches. A fingerprint only sees what the filesystem and `data_sources`
+/// report: a volume without change times (FAT), a restored timestamp, or an
+/// input nobody listed can hide a change. This bounds how long any of those
+/// can last. The cached rows stay on screen during the rescan.
+const MAX_ENTRY_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// The binary version stamped into every cache write; any mismatch on read
 /// invalidates the whole cache (see `parse_cache`).
@@ -80,7 +88,28 @@ struct CacheFile {
 #[derive(Debug, Serialize, Deserialize)]
 struct AgentCache {
     fingerprint: SourceFingerprint,
+    /// See [`ScanFingerprint::scanned_at`].
+    scanned_at: i64,
     sessions: Vec<CachedSession>,
+}
+
+impl AgentCache {
+    /// Whether the entry still answers for a source in state `current`. A
+    /// `scanned_at` in the future means the clock moved, so its age is unknown.
+    fn is_fresh(&self, current: &SourceFingerprint, now_ms: i64) -> bool {
+        current.is_complete()
+            && self.fingerprint == *current
+            && (0..=MAX_ENTRY_AGE_MS).contains(&now_ms.saturating_sub(self.scanned_at))
+    }
+}
+
+/// The source state a scan saw, and when. They travel together because a scan
+/// can be stored long after it ran: the TUI writes the cache when it exits.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScanFingerprint {
+    pub source: SourceFingerprint,
+    /// When the scan started, in Unix milliseconds.
+    pub scanned_at: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,45 +153,21 @@ const fn default_true() -> bool {
     true
 }
 
-fn cache_path() -> PathBuf {
+fn cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".cache"))
         .join("agf")
-        .join("sessions.json")
 }
 
-struct CacheWriteLock(PathBuf);
-
-impl CacheWriteLock {
-    fn acquire(path: PathBuf) -> std::io::Result<Self> {
-        for _ in 0..200 {
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
-                        .is_ok_and(|age| age > std::time::Duration::from_secs(300));
-                    if stale {
-                        let _ = fs::remove_dir(&path);
-                        continue;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "timed out waiting for cache write lock",
-        ))
-    }
+fn cache_path() -> PathBuf {
+    cache_dir().join("sessions.json")
 }
 
-impl Drop for CacheWriteLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
-    }
+/// Lock file for one kind of shared edit, for [`crate::fsx::lock`]. Kept here
+/// rather than beside the edited file, which can be the user's own shell rc or
+/// a version-controlled config.
+pub(crate) fn lock_path(name: &str) -> PathBuf {
+    cache_dir().join(format!("{name}.lock"))
 }
 
 /// True when the `AGF_DEBUG` env var is set (any value), probed once per process.
@@ -229,6 +234,7 @@ enum AgentCacheOut<'a> {
     Prior(AgentCache),
     Fresh {
         fingerprint: &'a SourceFingerprint,
+        scanned_at: i64,
         sessions: Vec<CachedSessionRef<'a>>,
     },
 }
@@ -593,6 +599,7 @@ pub fn load_cache_detailed() -> LoadedCache {
     let mut sessions = Vec::new();
     let mut stale = Vec::new();
     let mut fingerprints = HashMap::new();
+    let now_ms = crate::time::now_ms();
 
     for agent in installed {
         let current_fingerprint = current.remove(&agent).unwrap_or_default();
@@ -601,7 +608,7 @@ pub fn load_cache_detailed() -> LoadedCache {
             Some(ac) => {
                 // Stale-while-revalidate: cached payload remains visible until
                 // a successful worker result replaces it.
-                if !current_fingerprint.is_complete() || ac.fingerprint != current_fingerprint {
+                if !ac.is_fresh(&current_fingerprint, now_ms) {
                     stale.push(agent);
                     fingerprints.insert(agent, current_fingerprint);
                 }
@@ -641,7 +648,7 @@ pub fn write_cache(
     sessions: &[Session],
     skip_agents: &std::collections::HashSet<Agent>,
     invalidate_agents: &std::collections::HashSet<Agent>,
-    observed_fingerprints: &HashMap<Agent, SourceFingerprint>,
+    observed_fingerprints: &HashMap<Agent, ScanFingerprint>,
 ) {
     let candidates: Vec<Agent> = config::installed_agents()
         .into_iter()
@@ -649,7 +656,7 @@ pub fn write_cache(
         .filter(|agent| {
             observed_fingerprints
                 .get(agent)
-                .is_some_and(SourceFingerprint::is_complete)
+                .is_some_and(|observed| observed.source.is_complete())
         })
         .collect();
     // Nothing was rescanned and nothing must be dropped: the file on disk is
@@ -668,8 +675,7 @@ pub fn write_cache(
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let lock_path = path.with_file_name(".sessions-write.lock");
-    let Ok(_write_lock) = CacheWriteLock::acquire(lock_path) else {
+    let Ok(_lock) = crate::fsx::lock(&lock_path("sessions")) else {
         return;
     };
 
@@ -695,17 +701,22 @@ pub fn write_cache(
     // fingerprint differs from the stored one and the agent is rescanned, so
     // re-walking every scanned tree here to detect that change bought nothing
     // but another full walk per agent.
-    let fresh: Vec<(Agent, &SourceFingerprint)> = candidates
+    //
+    // Keep an entry that is still fresh, since rewriting it would change
+    // nothing but the file's mtime, and one from a later scan than ours: a
+    // window left open for days must not bring its old rows back on exit.
+    let now_ms = crate::time::now_ms();
+    let fresh: Vec<(Agent, &ScanFingerprint)> = candidates
         .iter()
         .filter_map(|agent| Some((*agent, observed_fingerprints.get(agent)?)))
+        .filter(|(agent, observed)| {
+            prior_agents.get(agent).is_none_or(|prior| {
+                !prior.is_fresh(&observed.source, now_ms)
+                    && !(observed.scanned_at..=now_ms).contains(&prior.scanned_at)
+            })
+        })
         .collect();
-    // An entry already stored under the same fingerprint describes the same
-    // source state; rewriting it would change nothing but the file's mtime.
-    changed |= fresh.iter().any(|(agent, observed)| {
-        prior_agents
-            .get(agent)
-            .is_none_or(|prior| &prior.fingerprint != *observed)
-    });
+    changed |= !fresh.is_empty();
     if !changed {
         return;
     }
@@ -723,7 +734,8 @@ pub fn write_cache(
         agents.insert(
             agent,
             AgentCacheOut::Fresh {
-                fingerprint: observed,
+                fingerprint: &observed.source,
+                scanned_at: observed.scanned_at,
                 sessions: agent_sessions,
             },
         );
@@ -914,6 +926,7 @@ mod tests {
                     digest: "fixture".to_string(),
                     complete: true,
                 },
+                scanned_at: 1,
                 sessions: vec![CachedSession {
                     agent: Agent::ClaudeCode,
                     session_id: "sid".to_string(),
@@ -1027,6 +1040,50 @@ mod tests {
         assert_eq!(loaded.project_path, scanned.project_path);
         assert_eq!(loaded.summaries, ["real prompt"]);
         assert_eq!(loaded.timestamp, scanned.timestamp);
+
+        // Past the age limit, or dated in the future, an unchanged entry is
+        // scanned again; its rows stay visible until then, and storing the
+        // new scan makes it fresh even though the fingerprint is the same.
+        let fresh: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        let entry = |cache: &serde_json::Value| {
+            let agents = cache["agents"].as_object().unwrap();
+            assert_eq!(agents.len(), 1);
+            agents.values().next().unwrap()["scanned_at"]
+                .as_i64()
+                .unwrap()
+        };
+        let scanned_at = entry(&fresh);
+        for shift in [-MAX_ENTRY_AGE_MS - 1000, 60 * 60 * 1000] {
+            let mut aged = fresh.clone();
+            for agent in aged["agents"].as_object_mut().unwrap().values_mut() {
+                agent["scanned_at"] = (scanned_at + shift).into();
+            }
+            fs::write(&path, aged.to_string()).unwrap();
+            let (sessions, stale) = load_cache();
+            assert_eq!((sessions.len(), stale), (1, vec![Agent::ClaudeCode]));
+            write_cache(&scan.sessions, &none, &none, &observed);
+            let stored = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(entry(&stored) >= scanned_at);
+            assert!(load_cache().1.is_empty());
+        }
+
+        // A window left open stores its scan late. The entry keeps the time of
+        // the scan, and never replaces the result of a later one, not even
+        // when the sources have changed since.
+        let _ = fs::remove_file(&path);
+        let mut late = observed.clone();
+        let scan_time = &mut late.get_mut(&Agent::ClaudeCode).unwrap().scanned_at;
+        *scan_time -= 2 * MAX_ENTRY_AGE_MS;
+        let late_time = *scan_time;
+        let stored = || serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        write_cache(&[], &none, &none, &late);
+        assert_eq!(entry(&stored()), late_time);
+        assert_eq!(load_cache().1, [Agent::ClaudeCode]);
+        write_cache(&scan.sessions, &none, &none, &observed);
+        late.get_mut(&Agent::ClaudeCode).unwrap().source.total_size += 1;
+        write_cache(&[], &none, &none, &late);
+        assert_eq!(entry(&stored()), scanned_at);
+        assert_eq!(load_cache().0.len(), 1);
 
         // An appended transcript makes the agent stale again.
         fs::write(project.join("sid-1.jsonl"), b"{\"cwd\":\"/tmp/p\"}\n{}\n").unwrap();

@@ -1,17 +1,22 @@
-# agf 0.19.1
+# agf 0.19.2
 
-Closes the two gaps 0.19.0 left in session list freshness.
+Several agf windows, or agf and another program, can now change the same file
+without losing each other's work.
 
-- **Windows.** An edit or a replaced file that keeps the size and restores the
-  modification time is now noticed. The cache fingerprint includes the change
-  time NTFS keeps for each file, as 0.19.0 did on Unix. File systems without
-  change times, such as FAT, still rely on size and modification time.
-- **Cursor.** Sessions whose project folder was missing during a scan, for
-  example on an unmounted drive, reappear once the folder is back. Before, they
-  stayed hidden until some Cursor file changed.
+- **Settings.** Saving in one window no longer undoes what another window saved,
+  such as a pinned session. A save writes only what that window changed.
+- **`agf setup`.** It appends its line instead of rewriting your shell startup
+  file, so a line another program adds at the same moment is kept. Running it
+  several times at once adds the line only once.
+- **Session lists.** Every agent is scanned again at least once a day even when
+  no change is visible. An edit the file system hides, for example on a FAT
+  drive, no longer stays hidden indefinitely. A window left open no longer
+  replaces newer cached sessions with its own older ones when it closes.
+- **After a crash.** A crash while agf was writing its cache no longer blocks
+  cache updates for the next five minutes.
 
-See the [0.19.0 release](https://github.com/subinium/agf/releases/tag/v0.19.0)
-for the other fixes to stale session lists.
+Also updates SuperLightTUI to 0.27.2. The first launch after the update scans
+every agent once.
 
 ## Install
 

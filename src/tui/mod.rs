@@ -199,6 +199,9 @@ pub struct App {
     pub agent_counts: HashMap<Agent, usize>,
     pub pinned_sessions: Vec<String>,
     pub settings: crate::settings::Settings,
+    /// The settings as this window last loaded or saved them. A save writes
+    /// only the difference, so it cannot undo another window's change.
+    pub(super) saved_settings: crate::settings::Settings,
     pub groups: Vec<ProjectGroup>,
     pub group_expanded: HashSet<String>,
     pub grouped_selected: usize,
@@ -218,7 +221,7 @@ pub struct App {
     pub failed_agents: HashSet<Agent>,
     /// Source snapshot paired with each successfully ingested worker result.
     /// Cache writes must use this snapshot, never a later unrelated mtime.
-    pub scan_fingerprints: HashMap<Agent, crate::cache::SourceFingerprint>,
+    pub scan_fingerprints: HashMap<Agent, crate::cache::ScanFingerprint>,
     /// Successful deletes made after workers started. Late results from those
     /// workers are filtered so they cannot resurrect a deleted row.
     deleted_tombstones: HashMap<Agent, HashSet<String>>,
@@ -314,6 +317,7 @@ impl App {
             agent_counts,
             pinned_sessions,
             settings,
+            saved_settings: crate::settings::Settings::default(),
             groups: Vec::new(),
             group_expanded: HashSet::new(),
             grouped_selected: 0,
@@ -327,6 +331,7 @@ impl App {
             fuzzy: FuzzyMatcher::new(),
             listable_count: 0,
         };
+        app.saved_settings = app.current_settings();
         app.rebuild_session_index();
         app.recount_agents();
         app.update_filter();
@@ -603,7 +608,8 @@ impl App {
         };
     }
 
-    pub fn save_settings(&mut self) {
+    /// The settings this window shows, in the form they are saved.
+    fn current_settings(&self) -> crate::settings::Settings {
         let mut settings = self.settings.clone();
         settings.summary_search_count = self.summary_search_count;
         settings.search_scope = if self.include_summaries {
@@ -613,8 +619,16 @@ impl App {
         };
         settings.pinned_sessions = self.pinned_sessions.clone();
         settings.show_recap = self.show_recap;
-        self.notice = Some(match settings.save_editable() {
-            Ok(()) => Notice::new(NoticeKind::Success, "Settings saved"),
+        settings
+    }
+
+    pub fn save_settings(&mut self) {
+        let settings = self.current_settings();
+        self.notice = Some(match settings.save_changes(&self.saved_settings) {
+            Ok(()) => {
+                self.saved_settings = settings;
+                Notice::new(NoticeKind::Success, "Settings saved")
+            }
             Err(error) => Notice::new(
                 NoticeKind::Error,
                 format!("Settings not saved: {}", error.kind()),
@@ -4566,7 +4580,7 @@ mod streaming_selection_tests {
     fn completed(sessions: Vec<Session>) -> crate::scanner::CompletedScan {
         crate::scanner::CompletedScan {
             sessions,
-            fingerprint: Some(crate::cache::SourceFingerprint::default()),
+            fingerprint: Some(crate::cache::ScanFingerprint::default()),
         }
     }
 
@@ -4775,6 +4789,33 @@ mod bulk_selection_tests {
             recap: None,
             interactive: true,
         }
+    }
+
+    /// A save writes the difference to `saved_settings`, so a window that
+    /// changed nothing must not differ from what it loaded.
+    #[test]
+    fn a_new_window_has_no_unsaved_settings() {
+        let loaded = crate::settings::Settings {
+            appearance: crate::settings::Appearance::Light,
+            search_scope: "all".into(),
+            summary_search_count: 9,
+            show_recap: true,
+            pinned_sessions: vec!["claude:other".into()],
+            ..crate::settings::Settings::default()
+        };
+        let app = App::new(
+            Vec::new(),
+            None,
+            loaded.summary_search_count,
+            true,
+            None,
+            loaded.pinned_sessions.clone(),
+            loaded.clone(),
+            None,
+            HashSet::new(),
+        );
+        assert_eq!(app.current_settings(), loaded);
+        assert_eq!(app.saved_settings, loaded);
     }
 
     fn app_with(sessions: Vec<Session>, settings: crate::settings::Settings) -> App {

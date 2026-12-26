@@ -424,7 +424,7 @@ pub struct CompletedScan {
     /// remain useful when an active agent appended concurrently or one store
     /// was skipped, but that snapshot must not be persisted as fresh cache
     /// state.
-    pub fingerprint: Option<crate::cache::SourceFingerprint>,
+    pub fingerprint: Option<crate::cache::ScanFingerprint>,
 }
 
 #[cfg(test)]
@@ -443,6 +443,7 @@ pub fn scan_agent_consistent_from(
     before: Option<crate::cache::SourceFingerprint>,
 ) -> Result<CompletedScan, String> {
     let before = before.unwrap_or_else(|| crate::cache::agent_fingerprint(agent));
+    let scanned_at = crate::time::now_ms();
     let ScanOutcome {
         mut sessions,
         complete,
@@ -463,7 +464,12 @@ pub fn scan_agent_consistent_from(
     sessions.sort_by(|a, b| compare_sessions(a, b, crate::model::SortMode::Time));
     Ok(CompletedScan {
         sessions,
-        fingerprint: (complete && before == after && !future_clamped).then_some(after),
+        fingerprint: (complete && before == after && !future_clamped).then_some(
+            crate::cache::ScanFingerprint {
+                source: after,
+                scanned_at,
+            },
+        ),
     })
 }
 

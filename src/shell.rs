@@ -1,5 +1,4 @@
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Which shell's command syntax is in effect for the current invocation.
@@ -294,45 +293,40 @@ pub fn setup(shell_override: Option<&str>) -> anyhow::Result<()> {
         }
     };
 
-    // Check if already configured (match the marker we write below, not a loose substring)
-    if rc_file.exists() {
-        let content = fs::read_to_string(&rc_file)?;
-        if content.contains("# agf - AI Agent Session Finder") {
-            eprintln!("Already configured in {}", rc_file.display());
-            eprintln!(
-                "Restart your shell or run: {reload} '{}'",
-                rc_file.display()
-            );
-            return Ok(());
-        }
-    }
-
-    // Ensure parent directory exists (for fish / PowerShell)
-    if let Some(parent) = rc_file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    // Append the init line
-    let mut content = if rc_file.exists() {
-        fs::read_to_string(&rc_file)?
-    } else {
-        String::new()
-    };
-
-    if !content.ends_with('\n') && !content.is_empty() {
-        content.push('\n');
-    }
-    content.push_str(&format!("\n# agf - AI Agent Session Finder\n{init_line}\n"));
-    // Atomic: this rewrites the user's shell rc in full, and a torn write here
-    // would leave them with a broken (or empty) login shell.
-    crate::fsx::write_atomic(&rc_file, content.as_bytes())?;
-
-    eprintln!("Added to {}", rc_file.display());
+    let added = add_init_line(&rc_file, &init_line, &crate::cache::lock_path("setup"))?;
+    eprintln!(
+        "{} {}",
+        if added {
+            "Added to"
+        } else {
+            "Already configured in"
+        },
+        rc_file.display()
+    );
     eprintln!(
         "Restart your shell or run: {reload} '{}'",
         rc_file.display()
     );
     Ok(())
+}
+
+/// Written above the init line; its presence means setup already ran.
+const SETUP_MARKER: &str = "# agf - AI Agent Session Finder";
+
+/// Append the init line to `rc_file` unless it is already there. Returns
+/// whether it was added.
+fn add_init_line(rc_file: &Path, init_line: &str, lock: &Path) -> std::io::Result<bool> {
+    crate::fsx::append(rc_file, lock, |current| {
+        if current.contains(SETUP_MARKER) {
+            return None;
+        }
+        let newline = if current.is_empty() || current.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        Some(format!("{newline}\n{SETUP_MARKER}\n{init_line}\n"))
+    })
 }
 
 /// Resolve the PowerShell `$PROFILE` (CurrentUserAllHosts) path.
@@ -490,6 +484,37 @@ fn is_powershell_single_quote(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn setup_adds_one_init_line_and_keeps_the_rest() {
+        let dir = crate::scanner::store_util::test_support::TempDir::new("setup");
+        let lock = dir.path().join("setup.lock");
+        let line = r#"eval "$(agf init zsh)""#;
+        let block = format!("\n{SETUP_MARKER}\n{line}\n");
+        for (name, before, after) in [
+            ("new/rc", None, block.clone()),
+            ("empty", Some(""), block.clone()),
+            ("ended", Some("a=1\n"), format!("a=1\n{block}")),
+            ("open", Some("a=1"), format!("a=1\n{block}")),
+        ] {
+            let rc = dir.path().join(name);
+            if let Some(before) = before {
+                fs::write(&rc, before).unwrap();
+            }
+            // However many run at once, one adds the line.
+            let added: usize = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| add_init_line(&rc, line, &lock).unwrap()))
+                    .collect();
+                runs.into_iter()
+                    .map(|run| usize::from(run.join().unwrap()))
+                    .sum()
+            });
+            assert_eq!(added, 1, "{name}");
+            assert_eq!(fs::read_to_string(&rc).unwrap(), after, "{name}");
+        }
+    }
 
     #[test]
     fn powershell_child_script_has_explicit_status_boundary() {

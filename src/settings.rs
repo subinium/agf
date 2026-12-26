@@ -30,7 +30,7 @@ impl Appearance {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Settings {
     #[serde(default)]
     pub appearance: Appearance,
@@ -104,69 +104,83 @@ impl Settings {
         }
     }
 
-    /// Persist settings to config.toml.
-    pub fn save_editable(&self) -> io::Result<()> {
+    /// Write what changed since `base`, the settings this window last loaded
+    /// or saved, to config.toml. Everything else in the file stays as it is
+    /// now, including what other windows saved in the meantime.
+    pub fn save_changes(&self, base: &Self) -> io::Result<()> {
         let path = config_path();
-        self.save_editable_to(&path)
+        self.save_changes_to(base, &path, &crate::cache::lock_path("config"))
             .map_err(|error| io::Error::new(error.kind(), save_error_diagnostic(&path, &error)))
     }
 
-    fn save_editable_to(&self, path: &Path) -> io::Result<()> {
-        // Only a missing file is a new configuration. Never overwrite an
-        // unreadable or malformed existing document with default settings.
-        let mut existing: toml::Table = match fs::read_to_string(path) {
-            Ok(content) => content.parse().map_err(|_| {
+    fn save_changes_to(&self, base: &Self, path: &Path, lock: &Path) -> io::Result<()> {
+        crate::fsx::update(path, lock, |current| {
+            // Only a missing file is a new configuration. Never overwrite an
+            // unreadable or malformed existing document with default settings.
+            let mut document: toml::Table = current.unwrap_or_default().parse().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid TOML configuration")
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
-            Err(error) => return Err(error),
-        };
+            })?;
+            let before = document.clone();
+            self.merge_changes(base, &mut document)?;
+            Ok((document != before).then(|| document.to_string()))
+        })
+        .map(|_| ())
+    }
 
-        if self.appearance == Appearance::Auto {
-            existing.remove("appearance");
-        } else {
-            existing.insert(
-                "appearance".into(),
-                toml::Value::String(self.appearance.label().to_ascii_lowercase()),
-            );
+    fn merge_changes(&self, base: &Self, document: &mut toml::Table) -> io::Result<()> {
+        if self.appearance != base.appearance {
+            if self.appearance == Appearance::Auto {
+                document.remove("appearance");
+            } else {
+                let label = self.appearance.label().to_ascii_lowercase();
+                document.insert("appearance".into(), label.into());
+            }
         }
-        existing.insert(
-            "search_scope".to_string(),
-            toml::Value::String(self.search_scope.clone()),
-        );
-        existing.insert(
-            "summary_search_count".to_string(),
-            toml::Value::Integer(
-                i64::try_from(self.summary_search_count)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
-            ),
-        );
-        if !self.pinned_sessions.is_empty() {
-            existing.insert(
-                "pinned_sessions".to_string(),
-                toml::Value::Array(
-                    self.pinned_sessions
-                        .iter()
-                        .map(|s| toml::Value::String(s.clone()))
-                        .collect(),
-                ),
-            );
-        } else {
-            existing.remove("pinned_sessions");
+        if self.search_scope != base.search_scope {
+            document.insert("search_scope".into(), self.search_scope.clone().into());
         }
-        if self.show_recap {
-            existing.insert("show_recap".to_string(), toml::Value::Boolean(true));
-        } else {
-            existing.remove("show_recap");
+        if self.summary_search_count != base.summary_search_count {
+            let count = i64::try_from(self.summary_search_count)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            document.insert("summary_search_count".into(), count.into());
         }
-
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)?;
+        if self.show_recap != base.show_recap {
+            if self.show_recap {
+                document.insert("show_recap".into(), true.into());
+            } else {
+                document.remove("show_recap");
+            }
         }
-        crate::fsx::write_atomic(path, existing.to_string().as_bytes())
+        // Pins are a set that several windows add to and remove from, so apply
+        // this window's additions and removals, not its whole list.
+        if self.pinned_sessions != base.pinned_sessions {
+            let mut pins = match document.remove("pinned_sessions") {
+                None => Vec::new(),
+                Some(toml::Value::Array(pins)) => pins,
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pinned_sessions is not a list",
+                    ));
+                }
+            };
+            let has = |pins: &[toml::Value], id: &str| pins.iter().any(|p| p.as_str() == Some(id));
+            pins.retain(|pin| {
+                pin.as_str().is_none_or(|id| {
+                    self.pinned_sessions.iter().any(|kept| kept == id)
+                        || !base.pinned_sessions.iter().any(|known| known == id)
+                })
+            });
+            for id in &self.pinned_sessions {
+                if !base.pinned_sessions.contains(id) && !has(&pins, id) {
+                    pins.push(id.clone().into());
+                }
+            }
+            if !pins.is_empty() {
+                document.insert("pinned_sessions".into(), pins.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -193,7 +207,21 @@ mod tests {
 
     struct TempDir(PathBuf);
 
+    /// Save `settings` as a window that loaded the defaults.
+    fn save(dir: &TempDir, settings: &Settings, path: &Path) -> io::Result<()> {
+        settings.save_changes_to(&Settings::default(), path, &dir.lock())
+    }
+
+    fn table(path: &Path) -> toml::Table {
+        fs::read_to_string(path).unwrap().parse().unwrap()
+    }
+
     impl TempDir {
+        /// Beside the directory, so tests can count what is inside it.
+        fn lock(&self) -> PathBuf {
+            self.0.with_extension("lock")
+        }
+
         fn new() -> Self {
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let stamp = std::time::SystemTime::now()
@@ -213,6 +241,7 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_file(self.lock());
         }
     }
 
@@ -221,13 +250,14 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.0.join("config.toml");
         fs::write(&path, "editor = 'code'\n[sources]\ncodex = '/custom'\n").unwrap();
+        let mut base = Settings::default();
         for appearance in [Appearance::Dark, Appearance::Light, Appearance::Auto] {
-            Settings {
+            let next = Settings {
                 appearance,
                 ..Settings::default()
-            }
-            .save_editable_to(&path)
-            .unwrap();
+            };
+            next.save_changes_to(&base, &path, &dir.lock()).unwrap();
+            base = next;
             let loaded = Settings::load_from(&path, |_| panic!("valid appearance rejected"));
             assert_eq!(loaded.appearance, appearance);
             let saved: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
@@ -284,7 +314,7 @@ mod tests {
         let path = dir.0.join("config.toml");
         let original = format!("api_key = \"{SECRET}\" trailing\n");
         fs::write(&path, &original).unwrap();
-        let error = Settings::default().save_editable_to(&path).unwrap_err();
+        let error = save(&dir, &Settings::default(), &path).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "invalid TOML configuration");
         let diagnostic = save_error_diagnostic(&path, &error);
@@ -301,7 +331,7 @@ mod tests {
         let path = dir.0.join("config.toml");
         for original in [b"[sources\nsecret = 'keep'".as_slice(), b"editor = '\xff'"] {
             fs::write(&path, original).unwrap();
-            let error = Settings::default().save_editable_to(&path).unwrap_err();
+            let error = save(&dir, &Settings::default(), &path).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(fs::read(&path).unwrap(), original);
             assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
@@ -315,45 +345,100 @@ mod tests {
         fs::create_dir(&path).unwrap();
         let marker = path.join("keep");
         fs::write(&marker, b"original").unwrap();
-        assert!(Settings::default().save_editable_to(&path).is_err());
+        assert!(save(&dir, &Settings::default(), &path).is_err());
         assert_eq!(fs::read(&marker).unwrap(), b"original");
     }
 
     #[test]
-    fn editable_save_merges_only_editable_fields() {
+    fn save_writes_only_what_changed() {
         let dir = TempDir::new();
         let path = dir.0.join("config.toml");
         fs::write(&path, "editor = 'code'\nshow_recap = true\npinned_sessions = ['old']\n[sources]\ncodex = '/custom'\n").unwrap();
-        let settings = Settings {
+        let base = Settings::load_from(&path, |_| panic!("valid config rejected"));
+        // Nothing changed: not even the formatting is touched.
+        let original = fs::read(&path).unwrap();
+        base.save_changes_to(&base, &path, &dir.lock()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let changed = Settings {
             search_scope: "all".into(),
-            ..Settings::default()
+            show_recap: false,
+            pinned_sessions: Vec::new(),
+            ..base.clone()
         };
-        settings.save_editable_to(&path).unwrap();
-        let saved: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
-        assert_eq!(saved["editor"].as_str(), Some("code"));
-        assert_eq!(saved["sources"]["codex"].as_str(), Some("/custom"));
-        assert_eq!(saved["search_scope"].as_str(), Some("all"));
-        assert_eq!(saved["summary_search_count"].as_integer(), Some(5));
-        assert!(!saved.contains_key("show_recap"));
-        assert!(!saved.contains_key("pinned_sessions"));
+        changed.save_changes_to(&base, &path, &dir.lock()).unwrap();
+        let expected = "editor = 'code'\nsearch_scope = 'all'\n[sources]\ncodex = '/custom'\n";
+        assert_eq!(table(&path), expected.parse().unwrap());
     }
 
     #[test]
-    fn editable_save_creates_missing_config_and_reports_bad_parent() {
+    fn windows_keep_each_others_changes() {
+        let dir = TempDir::new();
+        let path = dir.0.join("config.toml");
+        fs::write(&path, "pinned_sessions = ['a', 'b']\n").unwrap();
+        let base = Settings::load_from(&path, |_| panic!("valid config rejected"));
+        let save = |change: &dyn Fn(&mut Settings)| {
+            let mut window = base.clone();
+            change(&mut window);
+            window.save_changes_to(&base, &path, &dir.lock()).unwrap();
+        };
+        save(&|window| window.pinned_sessions.push("c".into()));
+        save(&|window| window.appearance = Appearance::Dark);
+        save(&|window| window.pinned_sessions.retain(|pin| pin != "a"));
+        // Pinned in two windows: listed once.
+        save(&|window| window.pinned_sessions.push("c".into()));
+        let expected = "appearance = 'dark'\npinned_sessions = ['b', 'c']\n";
+        assert_eq!(table(&path), expected.parse().unwrap());
+    }
+
+    #[test]
+    fn simultaneous_saves_all_land() {
+        let dir = TempDir::new();
+        let path = dir.0.join("config.toml");
+        let base = Settings::default();
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let (dir, path, base, start) = (&dir, &path, &base, &start);
+                scope.spawn(move || {
+                    let mut window = base.clone();
+                    window.pinned_sessions.push(format!("pin-{i:02}"));
+                    start.wait();
+                    window.save_changes_to(base, path, &dir.lock()).unwrap();
+                });
+            }
+        });
+        let mut pins = Settings::load_from(&path, |_| panic!("config corrupted")).pinned_sessions;
+        pins.sort();
+        let all: Vec<String> = (0..16).map(|i| format!("pin-{i:02}")).collect();
+        assert_eq!(pins, all);
+    }
+
+    #[test]
+    fn save_creates_missing_config_and_reports_bad_parent() {
         let dir = TempDir::new();
         let path = dir.0.join("nested/config.toml");
-        Settings::default().save_editable_to(&path).unwrap();
-        assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .parse::<toml::Table>()
-                .is_ok()
-        );
-        assert!(
-            Settings::default()
-                .save_editable_to(&path.join("config.toml"))
-                .is_err()
-        );
+        let changed = Settings {
+            show_recap: true,
+            ..Settings::default()
+        };
+        save(&dir, &changed, &path).unwrap();
+        assert_eq!(table(&path), "show_recap = true".parse().unwrap());
+        assert!(save(&dir, &changed, &path.join("config.toml")).is_err());
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn save_refuses_a_pin_list_it_does_not_understand() {
+        let dir = TempDir::new();
+        let path = dir.0.join("config.toml");
+        fs::write(&path, "pinned_sessions = 'a'\n").unwrap();
+        let changed = Settings {
+            pinned_sessions: vec!["b".into()],
+            ..Settings::default()
+        };
+        let error = save(&dir, &changed, &path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), b"pinned_sessions = 'a'\n");
     }
 }

@@ -46,14 +46,14 @@ fn cacheable_scan_batch(
     batch: &ScanBatch,
 ) -> (
     Vec<Session>,
-    std::collections::HashMap<Agent, crate::cache::SourceFingerprint>,
+    std::collections::HashMap<Agent, crate::cache::ScanFingerprint>,
 ) {
     let mut sessions = Vec::new();
     let mut fingerprints = std::collections::HashMap::new();
     for (agent, result) in batch {
         if let Ok(scan) = result
             && let Some(fingerprint) = &scan.fingerprint
-            && fingerprint.is_complete()
+            && fingerprint.source.is_complete()
         {
             // Persist the full worker result before applying display filters,
             // including hidden Codex subagent/exec rows.
@@ -739,10 +739,13 @@ mod tests {
         }
     }
 
-    fn complete_fingerprint() -> crate::cache::SourceFingerprint {
+    fn complete_fingerprint() -> crate::cache::ScanFingerprint {
         let mut value = serde_json::to_value(crate::cache::SourceFingerprint::default()).unwrap();
         value["complete"] = true.into();
-        serde_json::from_value(value).unwrap()
+        crate::cache::ScanFingerprint {
+            source: serde_json::from_value(value).unwrap(),
+            scanned_at: 0,
+        }
     }
 
     #[test]
@@ -795,7 +798,7 @@ mod tests {
                 Agent::OhMyPi,
                 Ok(crate::scanner::CompletedScan {
                     sessions: vec![session(Agent::OhMyPi, "unreadable", 4)],
-                    fingerprint: Some(crate::cache::SourceFingerprint::default()),
+                    fingerprint: Some(crate::cache::ScanFingerprint::default()),
                 }),
             ),
         ];
@@ -839,7 +842,7 @@ mod tests {
                     Agent::Codex,
                     Ok(crate::scanner::CompletedScan {
                         sessions: vec![session(Agent::Codex, "fresh", 3)],
-                        fingerprint: Some(crate::cache::SourceFingerprint::default()),
+                        fingerprint: Some(crate::cache::ScanFingerprint::default()),
                     }),
                 ),
             ],
