@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- SuperLightTUI 0.27.2.
+
 ## [0.19.1] - 2026-12-26
 
 ### Fixed
