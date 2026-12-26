@@ -1,6 +1,6 @@
 [package]
 name = "agf"
-version = "0.18.1"
+version = "0.19.0"
 edition = "2024"
 # 1.89 = rusqlite 0.41+, the first release bundling SQLite 3.54 (RUSTSEC-2026-0459).
 rust-version = "1.89"

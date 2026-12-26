@@ -563,6 +563,80 @@ fn rovo_uses_metadata_and_restores_the_selected_workspace() {
     assert!(fixture.sessions(&[], "rovo").is_empty());
 }
 
+/// `agf list` answers from the cache, which only covers installed agents, so
+/// this puts stub executables on PATH. (`agf search` always rescans.)
+#[cfg(unix)]
+#[test]
+fn cached_listings_follow_checkouts_and_symlinked_stores() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = Fixture::new("cached");
+    let bin = PathBuf::from(fixture.project("bin"));
+    for name in ["claude", "gemini"] {
+        fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = bin.to_string_lossy().into_owned();
+    let list = |agent: &str| {
+        fixture.json_with(
+            &[("PATH", &path)],
+            &["list", "--agent", agent, "--format", "json"],
+        )[0]
+        .clone()
+    };
+    let project = fixture.project("repo");
+    let elsewhere = PathBuf::from(fixture.project("elsewhere"));
+
+    let head = Path::new(&project).join(".git/HEAD");
+    fs::create_dir_all(head.parent().unwrap()).unwrap();
+    fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let claude = fixture.home.join(".claude");
+    fs::create_dir_all(claude.join("projects")).unwrap();
+    symlink(&elsewhere, claude.join("projects/-repo")).unwrap();
+    fs::write(
+        claude.join("history.jsonl"),
+        json!({"display": "hello", "project": project, "sessionId": id,
+               "timestamp": 1_766_000_000_000_i64})
+        .to_string(),
+    )
+    .unwrap();
+    let transcript = elsewhere.join(format!("{id}.jsonl"));
+    let cwd = |worktree: &str| {
+        let cwd = format!("{project}/.claude/worktrees/{worktree}");
+        json!({"type": "user", "cwd": cwd}).to_string()
+    };
+    fs::write(&transcript, cwd("first")).unwrap();
+    let row = list("claude");
+    assert_eq!(row["git_branch"], "main");
+    assert_eq!(row["worktree"], "first");
+
+    fs::write(&head, "ref: refs/heads/feature\n").unwrap();
+    assert_eq!(list("claude")["git_branch"], "feature");
+    fs::write(&transcript, cwd("second-one")).unwrap();
+    assert_eq!(list("claude")["worktree"], "second-one");
+
+    let gemini = fixture.home.join(".gemini");
+    fs::create_dir_all(gemini.join("tmp")).unwrap();
+    fs::create_dir_all(elsewhere.join("chats")).unwrap();
+    symlink(&elsewhere, gemini.join("tmp/repo")).unwrap();
+    fs::write(
+        gemini.join("projects.json"),
+        json!({"projects": {&project: "repo"}}).to_string(),
+    )
+    .unwrap();
+    for title in ["first title", "second, longer title"] {
+        fs::write(
+            elsewhere.join("chats/session-1.json"),
+            json!({"sessionId": "g-1", "lastUpdated": "2026-08-01T00:00:00Z",
+                   "summary": title, "messages": []})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(list("gemini")["summaries"][0], json!(title));
+    }
+}
+
 #[test]
 fn new_providers_are_listed_in_capabilities() {
     let fixture = Fixture::new("capabilities");

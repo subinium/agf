@@ -855,7 +855,52 @@ fn qwen_chat_sources(root: &std::path::Path) -> Vec<PathBuf> {
     sources
 }
 
-/// Paths whose newest mtime decides whether `agent`'s cache entry is still
+/// Symlinks to directories directly under `root`. The fingerprint walk never
+/// follows them, so an agent whose scanner does must also list the files it
+/// reads behind each link.
+fn linked_dirs(root: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// Paths directly under `dir` whose file name satisfies `wanted`.
+fn files_named(dir: &std::path::Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(&wanted))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Gemini chats the walk of `tmp` misses because the project folder or its
+/// `chats` folder is a symlink.
+fn linked_gemini_chats(tmp: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let chats = entry.path().join("chats");
+            let linked =
+                entry.file_type().is_ok_and(|kind| kind.is_symlink()) || chats.is_symlink();
+            linked.then_some(chats)
+        })
+        .flat_map(|chats| files_named(&chats, |name| name.starts_with("session-")))
+        .collect()
+}
+
+/// Paths whose metadata decides whether `agent`'s cache entry is still
 /// fresh (see `cache::load_cache`).
 ///
 /// These must cover **every** file the agent's scanner reads, not just its
@@ -871,7 +916,15 @@ pub fn data_sources(agent: Agent) -> Vec<PathBuf> {
         // appended to the transcript *after* the last prompt, so history.jsonl
         // alone would keep serving a one-cycle-stale recap forever.
         Agent::ClaudeCode => claude_dir()
-            .map(|d| vec![d.join("history.jsonl"), d.join("projects")])
+            .map(|d| {
+                let projects = d.join("projects");
+                let linked = linked_dirs(&projects);
+                let mut sources = vec![d.join("history.jsonl"), projects];
+                for dir in linked {
+                    sources.extend(files_named(&dir, |name| name.ends_with(".jsonl")));
+                }
+                sources
+            })
             .unwrap_or_default(),
         Agent::Codex => codex_dir()
             .map(|dir| {
@@ -936,12 +989,28 @@ pub fn data_sources(agent: Agent) -> Vec<PathBuf> {
             .map(|d| vec![d.join("chats"), d.join("projects")])
             .unwrap_or_default(),
         Agent::Gemini => gemini_dir()
-            .map(|d| vec![d.join("tmp"), d.join("projects.json")])
+            .map(|d| {
+                let tmp = d.join("tmp");
+                let linked = linked_gemini_chats(&tmp);
+                let mut sources = vec![tmp, d.join("projects.json")];
+                sources.extend(linked);
+                sources
+            })
             .unwrap_or_default(),
         Agent::Hermes => hermes_dir()
             .map(|d| sqlite_sources(d.join("state.db")))
             .unwrap_or_default(),
-        Agent::Yolop => yolop_sessions_dir().map(|d| vec![d]).unwrap_or_default(),
+        Agent::Yolop => yolop_sessions_dir()
+            .map(|d| {
+                let linked = linked_dirs(&d);
+                let mut sources = vec![d];
+                for dir in linked {
+                    sources.push(dir.join("workspace.json"));
+                    sources.push(dir.join("events.jsonl"));
+                }
+                sources
+            })
+            .unwrap_or_default(),
         Agent::PrimeAgent => {
             let mut sources = Vec::new();
             if let Ok(dir) = prime_agent_dir() {
@@ -1309,6 +1378,45 @@ pub fn installed_agents() -> Vec<Agent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_directories_are_listed_down_to_the_files_scanners_read() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::scanner::store_util::test_support::TempDir::new("linked-dirs");
+        let store = root.path().join("store");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(store.join("real/chats")).unwrap();
+        std::fs::create_dir_all(store.join("half")).unwrap();
+        std::fs::create_dir_all(outside.join("chats")).unwrap();
+        for file in ["real/chats/session-a.json", "plain.jsonl"] {
+            std::fs::write(store.join(file), "{}").unwrap();
+        }
+        for file in ["chats/session-b.json", "chats/logs.json", "c.jsonl"] {
+            std::fs::write(outside.join(file), "{}").unwrap();
+        }
+        symlink(&outside, store.join("linked")).unwrap();
+        symlink(outside.join("chats"), store.join("half/chats")).unwrap();
+        symlink(outside.join("c.jsonl"), store.join("file-link")).unwrap();
+        symlink(root.path().join("absent"), store.join("dangling")).unwrap();
+
+        assert_eq!(linked_dirs(&store), [store.join("linked")]);
+        assert_eq!(
+            files_named(&store.join("linked"), |name| name.ends_with(".jsonl")),
+            [store.join("linked/c.jsonl")]
+        );
+        let mut chats = linked_gemini_chats(&store);
+        chats.sort();
+        assert_eq!(
+            chats,
+            [
+                store.join("half/chats/session-b.json"),
+                store.join("linked/chats/session-b.json"),
+            ]
+        );
+        assert!(linked_dirs(&root.path().join("absent")).is_empty());
+    }
 
     #[test]
     fn rovo_sources_list_only_the_files_the_scanner_reads() {

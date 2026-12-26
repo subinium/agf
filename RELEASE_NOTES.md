@@ -1,35 +1,25 @@
-# agf 0.18.1
+# agf 0.19.0
 
-Adds Rovo CLI, the 25th agent, fixes a command injection in the fish shell
-wrapper, and updates SuperLightTUI. fish users should upgrade.
+Fixes cases where the session list kept showing old data after something had
+changed, and one where the cache was never used.
 
-## Security: fish wrapper
+## Session list freshness
 
-Resuming a session from fish could run commands hidden in the session's
-project path. The fish wrapper evals the command agf writes, quoted for POSIX
-shells, and fish reads `\'` as an escaped quote even inside single quotes. A
-directory named like `x\'; cmd; #`, recorded as a session's working directory,
-therefore ended the quote and ran `cmd`. agf now writes backslashes outside the
-quotes, which reads the same in fish and in POSIX shells. bash, zsh and
-PowerShell were not affected.
+- **Edits that restore the modification time.** On Unix, an in-place edit that
+  kept a file's size and put its old modification time back went unnoticed. The
+  cache fingerprint now includes each file's change time, at no extra I/O.
+  Thanks to @sraizada42 for finding and fixing this (#103).
+- **Claude Code branches.** Rows show the branch each project is on now. After
+  a checkout, the list kept the old branch until some Claude session changed.
+- **Symlinked directories.** Claude Code, Gemini and Yolop sessions stored
+  behind a symlinked directory now refresh when they change.
+- **Cursor.** Chats whose `store.db` uses a write-ahead log are cached again
+  instead of being rescanned on every launch.
 
-## Rovo CLI
-
-- `agf --agent rovo` (and the TUI, JSON CLI and MCP server) lists sessions of
-  Atlassian's standalone Rovo CLI from `~/.rovo/sessions` by title and
-  workspace, and resumes one with `rovo run --restore <id>` in the workspace it
-  was recorded in.
-- Only each session's small `metadata.json` is read. The conversation snapshot
-  is checked for presence and modification time and never opened.
-- Deletion stays with Rovo CLI. Legacy `~/.rovodev` stores from
-  `acli rovodev` are not scanned.
-
-Thanks to @sraizada42 for the contribution (#101).
-
-## SuperLightTUI 0.27.1
-
-- An unchanged frame writes nothing to the terminal.
-- A `kill -TSTP` sent from outside suspends cleanly between frames.
+The first launch after upgrading rescans every agent once, as with any upgrade.
+On Unix, a metadata-only change to a session file, such as `chmod`, can cause
+one extra rescan. An edit that also preserves the change time is still not
+detected, and Windows does not use change times.
 
 ## Install
 
@@ -37,6 +27,3 @@ Thanks to @sraizada42 for the contribution (#101).
 cargo install agf --locked
 brew install subinium/tap/agf
 ```
-
-The full 0.18.0 notes, including everything since 0.15.1, are on the
-[0.18.0 release](https://github.com/subinium/agf/releases/tag/v0.18.0).
